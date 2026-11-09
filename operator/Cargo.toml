@@ -16,7 +16,7 @@ clevis-pin-trustee-lib.workspace = true
 trusted-cluster-operator-lib = { path = "../lib" }
 compute-pcrs-lib.workspace = true
 env_logger.workspace = true
-futures-util = "0.3.32"
+futures-util.workspace = true
 hex.workspace = true
 jsonptr = "0.8.1"
 k8s-openapi.workspace = true

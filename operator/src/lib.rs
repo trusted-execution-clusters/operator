@@ -51,6 +51,7 @@ pub struct OperatorContext {
     pub secret_store: Store<Secret>,
     pub image_store: Store<ApprovedImage>,
     pub deployment_store: Store<Deployment>,
+    pub daemon_image: String,
     #[cfg(feature = "openshift")]
     pub mc_store: Store<MachineConfig>,
     #[cfg(feature = "openshift")]
@@ -70,6 +71,7 @@ impl OperatorContext {
             secret_store: reflector::store().0,
             image_store: reflector::store().0,
             deployment_store: reflector::store().0,
+            daemon_image: String::new(),
             #[cfg(feature = "openshift")]
             mc_store: reflector::store().0,
             #[cfg(feature = "openshift")]

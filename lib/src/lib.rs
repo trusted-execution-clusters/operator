@@ -50,6 +50,8 @@ pub const ATTESTATION_KEY_SECRET_FINALIZER: &str =
 pub const MACHINE_DAEMON_HOST_ROOT: &str = "/host";
 /// Name of operator-managed Trustee TLS secret
 pub const MANAGED_TRUSTEE_TLS: &str = "trustee-serving-tls";
+/// Label to be added to confidential nodes
+pub const MACHINE_NODE_LABEL: &str = "trusted-execution-clusters.io/machine";
 /// Deployment annotation for the TLS revision used
 pub const TLS_REVISION: &str = "trusted-execution-clusters.io/tls-revision";
 

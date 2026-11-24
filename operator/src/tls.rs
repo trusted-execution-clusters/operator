@@ -460,3 +460,147 @@ pub fn registration_tls_args() -> [String; 4] {
         format!("{TLS_DIR}/tls.key"),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{dummy_deployment, dummy_machine};
+
+    use http::{Method, Request, StatusCode};
+    use k8s_openapi::ByteString;
+    use kube::api::ObjectList;
+    use kube::client::Body;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::x509::X509;
+    use trusted_cluster_operator_test_utils::mock_client::*;
+
+    fn source_secret(name: &str) -> Secret {
+        let key = PKey::generate_ed25519().unwrap();
+        let mut cert = X509::builder().unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.sign(&key, MessageDigest::null()).unwrap();
+        let cert = cert.build().to_pem().unwrap();
+        let data = BTreeMap::from([
+            ("ca.crt".to_string(), ByteString(cert.clone())),
+            ("tls.crt".to_string(), ByteString(cert)),
+        ]);
+        let meta = ObjectMeta {
+            name: Some(name.to_string()),
+            ..Default::default()
+        };
+        Secret {
+            metadata: meta,
+            data: Some(data),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_stage_ca() {
+        let mut certs = TrusteeCerts::default();
+        let now = Utc::now();
+        let grace = 60;
+        let later = now + chrono::TimeDelta::seconds(15);
+        let staged_now = stage_ca(&mut certs, "old", "new", now, grace).unwrap();
+        assert_eq!(staged_now, Duration::from_secs(60));
+        let staged_later = stage_ca(&mut certs, "old", "new", later, grace).unwrap();
+        assert_eq!(staged_later, Duration::from_secs(45));
+        let deadline = now + chrono::TimeDelta::seconds(60);
+        let staged_over = stage_ca(&mut certs, "old", "new", deadline, grace).unwrap();
+        assert!(staged_over.is_zero());
+        certs.revoked_certs.push("alternate".to_string());
+        let staged_alternate = stage_ca(&mut certs, "old", "alternate", deadline, grace).unwrap();
+        assert_eq!(staged_alternate, Duration::from_secs(60));
+        assert_eq!(certs.machine_certs, ["old", "new", "alternate"]);
+        assert!(certs.revoked_certs.is_empty());
+    }
+
+    #[test]
+    fn test_revoke_other_certs() {
+        let mut certs = TrusteeCerts {
+            machine_certs: ["old", "new", "alternate"].map(str::to_string).to_vec(),
+            revoked_certs: Vec::new(),
+            want_cert: Some("alternate".to_string()),
+            want_since: Some(Utc::now().to_string()),
+        };
+        revoke_other_certs(&mut certs, "alternate");
+        assert_eq!(certs.machine_certs, ["alternate"]);
+        assert_eq!(certs.revoked_certs, ["old", "new"]);
+        assert_eq!(certs.want_cert, None);
+        assert_eq!(certs.want_since, None);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_trustee() {
+        let mut cluster = dummy_cluster();
+        cluster.spec.trustee_secret = Some("configured-tls".to_string());
+        let owner = operator::generate_owner_reference(&cluster).unwrap();
+        let mut active =
+            managed_secret(Default::default(), &source_secret("configured-tls"), &owner);
+        active.metadata.resource_version = Some("18".to_string());
+        let desired = source_secret("configured-tls");
+        let secret = Some(MANAGED_TRUSTEE_TLS);
+        let revision = Some(trustee_revision(&active).unwrap());
+        let deployment = dummy_deployment(TRUSTEE_DEPLOYMENT, secret, revision);
+        let machines = ObjectList {
+            items: vec![dummy_machine("machine-1")],
+            types: Default::default(),
+            metadata: Default::default(),
+        };
+        let state = (deployment, active, desired, machines);
+        let clos = move |req: Request<Body>, n| {
+            let (deployment, active, desired, machines) = state.clone();
+            async move {
+                match (req.method(), n) {
+                    (&Method::GET, 0) => Ok(serde_json::to_string(&deployment).unwrap()),
+                    (&Method::GET, 1) => Ok(serde_json::to_string(&active).unwrap()),
+                    (&Method::GET, 2) => Err(StatusCode::NOT_FOUND),
+                    (&Method::GET, 3) => Ok(serde_json::to_string(&desired).unwrap()),
+                    (&Method::POST, 4) => Ok(get_body_string(req).await),
+                    (&Method::GET, 5) => Ok(serde_json::to_string(&machines).unwrap()),
+                    _ => panic!("unexpected request {n}: {req:?}"),
+                }
+            }
+        };
+        count_check!(6, clos, |client| {
+            let (reason, _) = reconcile_trustee(&client, &cluster, &owner).await.unwrap();
+            assert_eq!(reason, CERTS_ADDING_NEW_REASON);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_registration() {
+        let name = "register-server";
+        let previous_secret = "old-tls";
+        let previous = source_secret(previous_secret);
+        let deployed_revision = tls_revision(&previous, previous_secret).unwrap();
+        let deployment = dummy_deployment(name, Some(previous_secret), Some(deployed_revision));
+        let mut source = source_secret(previous_secret);
+        let new_secret = "new-tls";
+        let data = source.data.as_mut().unwrap();
+        data.insert("tls.key".to_string(), ByteString(b"invalid PEM".to_vec()));
+        let clos = move |req: Request<Body>, n| {
+            let deployment = deployment.clone();
+            let source = source.clone();
+            async move {
+                match (req.method(), n) {
+                    (&Method::GET, 0) => Ok(serde_json::to_string(&deployment).unwrap()),
+                    (&Method::GET, 1) => Ok(serde_json::to_string(&source).unwrap()),
+                    (&Method::PATCH, 2) => {
+                        let patch: serde_json::Value =
+                            serde_json::from_str(&get_body_string(req).await).unwrap();
+                        let pod = &patch["spec"]["template"]["spec"];
+                        assert_eq!(pod["volumes"][0]["secret"]["secretName"], new_secret);
+                        Ok(serde_json::to_string(&deployment).unwrap())
+                    }
+                    _ => panic!("unexpected request {n}: {req:?}"),
+                }
+            }
+        };
+        count_check!(3, clos, |client| {
+            let secret = Some(new_secret);
+            reconcile_registration(&client, name, secret).await.unwrap();
+        });
+    }
+}

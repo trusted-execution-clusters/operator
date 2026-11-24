@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, ensure};
-use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{Secret, SecretVolumeSource, Volume, VolumeMount};
+use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
+use k8s_openapi::api::core::v1::{Container, Secret, SecretVolumeSource, Volume, VolumeMount};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::api::{Patch, PatchParams};
 use kube::{Api, Client, ResourceExt};
@@ -14,10 +14,10 @@ use trusted_cluster_operator_lib::{endpoints::TRUSTEE_DEPLOYMENT, *};
 
 const TLS_SOURCE: &str = "trusted-execution-clusters.io/tls-source-secret";
 
-/// Returns a volume referencing `secret_name` and a matching mount
+/// Returns a volume referencing `secret_name` and a matching read-only mount
 /// at `TLS_DIR` for a serving container.
 pub fn tls_volume(secret_name: &str) -> (Volume, VolumeMount) {
-    let name = secret_name.to_string();
+    let name = "serving-tls".to_string();
     let volume = Volume {
         name: name.clone(),
         secret: Some(SecretVolumeSource {
@@ -29,6 +29,7 @@ pub fn tls_volume(secret_name: &str) -> (Volume, VolumeMount) {
     let mount = VolumeMount {
         name,
         mount_path: TLS_DIR.to_string(),
+        read_only: Some(true),
         ..Default::default()
     };
     (volume, mount)
@@ -74,6 +75,20 @@ fn secret_entry<'a>(secret: &'a Secret, key: &str) -> Result<&'a [u8]> {
 pub fn trustee_ca(secret: &Secret) -> Result<&str> {
     std::str::from_utf8(secret_entry(secret, "ca.crt")?)
         .context("Trustee CA certificate is not UTF-8")
+}
+
+/// Returns a hex-encoded SHA-256 revision for a Pod template from the source
+/// Secret name, `tls.crt`, and optional `ca.crt`. Returns an error when the
+/// serving certificate is missing or empty.
+fn tls_revision(secret: &Secret, source_name: &str) -> Result<String> {
+    let data = secret.data.as_ref().and_then(|data| data.get("ca.crt"));
+    let ca = data.map_or(&[][..], |bytes| bytes.0.as_slice());
+    let mut hash = openssl::sha::Sha256::new();
+    for value in [source_name.as_bytes(), secret_entry(secret, "tls.crt")?, ca] {
+        hash.update(&(value.len() as u64).to_be_bytes());
+        hash.update(value);
+    }
+    Ok(hex::encode(hash.finish()))
 }
 
 /// Returns the operator-managed Trustee Secret with the source Secret's data
@@ -122,6 +137,35 @@ pub async fn ensure_trustee_secret(
     Ok(secrets.create(&Default::default(), &secret).await?)
 }
 
+/// Patches the Deployment through the supplied API with a TLS volume and revision
+/// annotation. Uses the Deployment's resource version and returns success when
+/// the API accepts the Pod template change that requests a rollout.
+async fn patch_tls_template(
+    deployments: &Api<Deployment>,
+    deployment: &Deployment,
+    volume: &Volume,
+    revision: &str,
+) -> Result<()> {
+    let template = json!({
+        "metadata": { "annotations": { TLS_REVISION: revision } },
+        "spec": { "volumes": [volume] }
+    });
+    let patch = Patch::Strategic(json!({
+        "metadata": { "resourceVersion": deployment.metadata.resource_version },
+        "spec": { "template": template }
+    }));
+    deployments
+        .patch(&deployment.name_any(), &PatchParams::default(), &patch)
+        .await?;
+    Ok(())
+}
+
+fn deployed_revision(deployment: &Deployment) -> Option<&str> {
+    let meta = deployment.spec.as_ref()?.template.metadata.as_ref()?;
+    let annots = meta.annotations.as_ref()?;
+    annots.get(TLS_REVISION).map(String::as_str)
+}
+
 async fn switch_to_managed_secret(
     deployments: &Api<Deployment>,
     deployment: &Deployment,
@@ -164,6 +208,84 @@ pub async fn migrate_trustee_secret(
         switch_to_managed_secret(&deployments, &deployment, volume).await?;
     }
     Ok(())
+}
+
+pub async fn reconcile_registration(
+    client: &Client,
+    deployment_name: &str,
+    configured: Option<&str>,
+) -> Result<()> {
+    let Some(configured) = configured else {
+        return Ok(());
+    };
+    let deployments: Api<Deployment> = Api::default_namespaced(client.clone());
+    let Some(deployment) = deployments.get_opt(deployment_name).await? else {
+        return Ok(());
+    };
+    let mounted = tls_mount(&deployment)?;
+    let secrets: Api<Secret> = Api::default_namespaced(client.clone());
+    let source = secrets.get(configured).await?;
+    let revision = tls_revision(&source, configured)?;
+    if let Some((current, _)) = mounted
+        && mounted_secret(current)? == configured
+        && deployed_revision(&deployment) == Some(revision.as_str())
+    {
+        return Ok(());
+    }
+
+    let (volume, mount) = tls_volume(configured);
+    if let Some((current, _)) = mounted {
+        let mut volume = current.clone();
+        let ctx = "Missing TLS volume Secret";
+        let secret_name = Some(configured.to_string());
+        volume.secret.as_mut().context(ctx)?.secret_name = secret_name;
+        return patch_tls_template(&deployments, &deployment, &volume, &revision).await;
+    }
+
+    // Older installs could start without TLS while waiting for the configured Secret.
+    let depl_spec = deployment.spec.as_ref();
+    let pod_spec = depl_spec.and_then(|spec: &DeploymentSpec| spec.template.spec.as_ref());
+    let cont = pod_spec.and_then(|pod| {
+        let has_name = |cont: &&Container| cont.name == deployment_name;
+        pod.containers.iter().find(has_name)
+    });
+    let mut args = cont.and_then(|c| c.args.clone()).unwrap_or_default();
+    args.extend(registration_tls_args());
+    let patch = Patch::Strategic(json!({
+        "metadata": { "resourceVersion": deployment.metadata.resource_version },
+        "spec": { "template": {
+            "metadata": { "annotations": { TLS_REVISION: revision } },
+            "spec": {
+            "volumes": [volume],
+            "containers": [{
+                "name": deployment_name,
+                "args": args,
+                "volumeMounts": [mount],
+            }]
+        } } },
+    }));
+    let pp = Default::default();
+    deployments.patch(deployment_name, &pp, &patch).await?;
+    Ok(())
+}
+
+/// Reads the configured registration Secret in the client's default namespace.
+/// Returns its volume, read-only mount, and TLS revision for the Pod template,
+/// or `None` if the name is unset or the Secret is absent.
+pub async fn registration_tls(
+    client: &Client,
+    configured: &Option<String>,
+) -> Result<Option<(Volume, VolumeMount, String)>> {
+    let Some(name) = configured else {
+        return Ok(None);
+    };
+    let secrets: Api<Secret> = Api::default_namespaced(client.clone());
+    let Some(secret) = secrets.get_opt(name).await? else {
+        log::warn!("Configured TLS Secret {name} does not exist");
+        return Ok(None);
+    };
+    let (volume, mount) = tls_volume(name);
+    Ok(Some((volume, mount, tls_revision(&secret, name)?)))
 }
 
 /// Returns the four command-line arguments that point a registration server to

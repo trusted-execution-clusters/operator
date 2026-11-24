@@ -13,9 +13,9 @@ use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
 use kube::runtime::controller::{Action, Controller};
-use kube::runtime::reflector;
+use kube::runtime::reflector::{self, ObjectRef, Store};
 use kube::runtime::watcher;
-use kube::{Api, Client};
+use kube::{Api, Client, ResourceExt};
 use log::{info, warn};
 
 use operator::*;
@@ -193,8 +193,7 @@ async fn handle_upgrade(
                 .patch_status(name, &Default::default(), &patch)
                 .await?;
         }
-        tls::migrate_trustee_secret(&ctx.client, cluster).await?;
-        return Ok(Some(LONG_REQUEUE));
+        return Ok(Some(reconcile_tls(ctx, cluster).await?));
     }
 
     // A previous upgrade failed and requires manual intervention;
@@ -268,6 +267,37 @@ async fn handle_upgrade(
     };
     update_status!(clusters, name, status)?;
     Ok(Some(LONG_REQUEUE))
+}
+
+async fn reconcile_tls(ctx: &OperatorContext, cluster: &TrustedExecutionCluster) -> Result<Action> {
+    tls::migrate_trustee_secret(&ctx.client, cluster).await?;
+    let reg_secret = cluster.spec.register_server_secret.as_deref();
+    let ak_secret = cluster.spec.attestation_key_register_secret.as_deref();
+    let (registration, ak_registration) = tokio::join!(
+        tls::reconcile_registration(&ctx.client, REGISTER_SERVER_DEPLOYMENT, reg_secret),
+        tls::reconcile_registration(&ctx.client, ATTESTATION_KEY_REGISTER_DEPLOYMENT, ak_secret),
+    );
+    registration.context("Failed to reconcile register-server TLS")?;
+    ak_registration.context("Failed to reconcile attestation-key-register TLS")?;
+    Ok(LONG_REQUEUE)
+}
+
+fn tls_secret_mapper(
+    secret: &Secret,
+    tecs: &Store<TrustedExecutionCluster>,
+) -> Vec<ObjectRef<TrustedExecutionCluster>> {
+    let name = secret.name_any();
+    let has_secret = |tec: &Arc<TrustedExecutionCluster>| {
+        let is_secret = |configured: &&Option<String>| configured.as_deref() == Some(&name);
+        let secrets = [
+            &tec.spec.register_server_secret,
+            &tec.spec.attestation_key_register_secret,
+        ];
+        secrets.iter().any(is_secret)
+    };
+    let filter = tecs.state().into_iter().filter(has_secret);
+    let make_ref = |tec: Arc<TrustedExecutionCluster>| ObjectRef::from_obj(tec.as_ref());
+    filter.map(make_ref).collect::<Vec<_>>()
 }
 
 /// Performs a fresh install of the operator-managed components for a newly created cluster.
@@ -738,7 +768,17 @@ async fn main() -> Result<()> {
     #[cfg(feature = "openshift")]
     openshift_images::launch_rv_mc_controller(ctx.clone()).await;
 
-    Controller::new(cl, watcher::Config::default())
+    let deployments: Api<Deployment> = Api::default_namespaced(kube_client.clone());
+
+    let controller = Controller::new(cl, watcher::Config::default());
+    let tecs = controller.store();
+    controller
+        .owns(deployments, Default::default())
+        .watches(
+            Api::<Secret>::default_namespaced(kube_client),
+            Default::default(),
+            move |secret| tls_secret_mapper(&secret, &tecs),
+        )
         .run(reconcile, controller_error_policy, ctx)
         .for_each(controller_info)
         .await;

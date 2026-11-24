@@ -6,7 +6,13 @@ For production environments, this is strongly recommended.
 When TLS authentication is enabled, the operator assumes secrets shaped like the ones issued by [cert-manager](https://cert-manager.io/), i.e. containing a `tls.key`, `tls.crt`, and `ca.crt`.
 The latter are only required in the Trustee and AK registration secrets, where register-server uses them to provide certificates for these endpoints.
 
-Updating certificates is **not** yet supported.
+## Updating certificates
+
+To rotate a registration server's certificate, update its Secret in place or
+point `spec.registerServerSecret` or `spec.attestationKeyRegisterSecret` to a
+new Secret. The operator rolls out the affected Deployment directly.
+
+Updating Trustee certificates is **not** yet supported.
 
 ## Creating secrets
 

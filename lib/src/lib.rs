@@ -48,6 +48,8 @@ pub const ATTESTATION_KEY_SECRET_FINALIZER: &str =
     "trusted-execution-clusters.io/attestationkey-secret-finalizer";
 /// Path where the machine daemon's DaemonSet mounts the node's root filesystem
 pub const MACHINE_DAEMON_HOST_ROOT: &str = "/host";
+/// Name of operator-managed Trustee TLS secret
+pub const MANAGED_TRUSTEE_TLS: &str = "trustee-serving-tls";
 
 #[macro_export]
 macro_rules! update_status {

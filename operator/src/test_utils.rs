@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
+use crate::tls::tls_volume;
 use crate::trustee;
 use compute_pcrs_lib::Pcr;
-use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
+use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStatus};
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
@@ -258,7 +259,13 @@ pub fn dummy_ak_secret(name: &str) -> Secret {
     }
 }
 
-pub fn dummy_deployment(name: &str, image_tag: Option<&str>) -> Deployment {
+pub fn dummy_deployment(
+    name: &str,
+    image_tag: Option<&str>,
+    tls_secret: Option<&str>,
+    tls_revision: Option<String>,
+) -> Deployment {
+    let tls_vvm = tls_secret.map(tls_volume);
     Deployment {
         metadata: kube::api::ObjectMeta {
             name: Some(name.to_string()),
@@ -266,17 +273,29 @@ pub fn dummy_deployment(name: &str, image_tag: Option<&str>) -> Deployment {
         },
         spec: Some(DeploymentSpec {
             template: PodTemplateSpec {
+                metadata: Some(ObjectMeta {
+                    annotations: tls_revision
+                        .map(|r| BTreeMap::from([(TLS_REVISION.to_string(), r)])),
+                    ..Default::default()
+                }),
                 spec: Some(PodSpec {
                     containers: vec![Container {
                         name: name.to_string(),
                         image: image_tag.map(|t| format!("registry.example.com/{name}:{t}")),
+                        volume_mounts: tls_vvm.as_ref().map(|(_, vm)| vec![vm.clone()]),
                         ..Default::default()
                     }],
+                    volumes: tls_vvm.map(|(v, _)| vec![v]),
                     ..Default::default()
                 }),
             },
             ..Default::default()
         }),
-        ..Default::default()
+        status: Some(DeploymentStatus {
+            observed_generation: Some(2),
+            updated_replicas: Some(1),
+            available_replicas: Some(1),
+            ..Default::default()
+        }),
     }
 }

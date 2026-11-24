@@ -1248,7 +1248,7 @@ mod tests {
             (1, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // converge_trustee: get_opt Deployment -- found with old image
             (2, &Method::GET) => {
-                let depl = dummy_deployment(TRUSTEE_DEPLOYMENT, Some("0.1.0"));
+                let depl = dummy_deployment(TRUSTEE_DEPLOYMENT, Some("0.1.0"), None, None);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
             // generate_trustee_data: ConfigMap already exists

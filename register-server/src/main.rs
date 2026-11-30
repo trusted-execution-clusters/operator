@@ -182,7 +182,7 @@ fn generate_ignition(
             url: format!("{trustee_scheme}://{}", endpoint_info.trustee_addr),
             cert: trustee_cert,
         }],
-        path: format!("default/{id}/root"),
+        path: format!("kbs:///default/{id}/root"),
         // TODO retry forever once we don't need a debugging shell
         num_retries: Some(NumRetries::Finite(RETRIES)),
         initdata: None,

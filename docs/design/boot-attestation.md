@@ -22,7 +22,7 @@ Example of the pin configuration:
       "cert": ""
     }
   ],
-  "path": "conf-cluster/12345/root",
+  "path": "kbs://conf-cluster/12345/root",
   "initdata": "{ uuid: \"12345\"}"
 }
 ```

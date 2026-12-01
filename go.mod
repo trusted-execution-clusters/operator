@@ -11,8 +11,8 @@ require (
 	github.com/mikefarah/yq/v4 v4.54.3
 	github.com/openshift/api v0.0.0-20260710200753-d8a1748da7dc
 	github.com/projectcalico/api v0.0.0-20251022175904-f2ab03771208
-	k8s.io/api v0.36.6
-	k8s.io/apimachinery v0.36.6
+	k8s.io/api v0.36.7
+	k8s.io/apimachinery v0.36.7
 	sigs.k8s.io/controller-runtime v0.24.1
 	sigs.k8s.io/controller-tools v0.21.0
 	sigs.k8s.io/yaml v1.6.0

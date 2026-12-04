@@ -194,11 +194,21 @@ pub trait NodeBackend: Send + Sync {
         // Extract the UUID from the Clevis token in the LUKS header
         let root_volume = self.get_root_volume().await?;
         let uuid_cmd = format!(
-            "sudo cryptsetup token export --token-id 0 /dev/{root_volume} | jq -r \".jwe.protected\" | jose b64 dec -i- | jq -r \".clevis.path\" | cut -d/ -f2"
+            "sudo cryptsetup token export --token-id 0 /dev/{root_volume} | jq -r '.jwe.protected' | jose b64 dec -i-"
         );
         let ctx = "Failed to extract UUID from VM";
-        let uuid_output = self.ssh_exec(&uuid_cmd).await.context(ctx)?;
-        let uuid = uuid_output.trim();
+        let jwe_output = self.ssh_exec(&uuid_cmd).await.context(ctx)?;
+        let jwe_json = serde_json::from_str::<serde_json::Value>(&jwe_output)?;
+        let clevis_config = jwe_json.get("clevis").context(ctx)?;
+        // TODO can revert this to simpler jq & cut once pin & paths are stabilized in all CoreOSs
+        let path = if let Some(json_path) = clevis_config.get("path") {
+            json_path.as_str().unwrap()
+        } else if let Some(json_path) = clevis_config.get("trustee").and_then(|t| t.get("path")) {
+            json_path.as_str().unwrap()
+        } else {
+            return Err(anyhow!("No path found in Clevis config"));
+        };
+        let uuid = path.split('/').rev().nth(1).unwrap_or_default();
 
         if uuid.is_empty() {
             return Err(anyhow!("Retrieved empty UUID from VM"));

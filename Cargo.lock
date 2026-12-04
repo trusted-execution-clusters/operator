@@ -3722,7 +3722,7 @@ dependencies = [
 [[package]]
 name = "reference-values"
 version = "0.1.0"
-source = "git+https://github.com/trusted-execution-clusters/reference-values#c2c21ad36d138b6ed5121bd03e3c14ad86b127da"
+source = "git+https://github.com/trusted-execution-clusters/reference-values#1ae2b0b82bfc396aec1b9100a3edaebaaf09193f"
 
 [[package]]
 name = "regex"

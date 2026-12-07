@@ -278,7 +278,7 @@ $(YQ): $(LOCALBIN)
 
 $(KOPIUM): $(LOCALBIN)
 	{ curl -fsSL https://github.com/kube-rs/kopium/releases/download/$(KOPIUM_VERSION)/kopium-$(KOPIUM_TARGET).tar.xz \
-		| tar -xJ -C $(LOCALBIN) \
+		| tar -xJ --strip-components=1 -C $(LOCALBIN) \
 		&& mv $(LOCALBIN)/kopium $(KOPIUM); } \
 		|| $(call cargo-install-tool,$(KOPIUM),kopium,$(KOPIUM_VERSION))
 

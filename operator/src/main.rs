@@ -170,6 +170,7 @@ async fn handle_upgrade(
     let name = &state.name;
     let generation = state.generation;
     let existing_status = &state.existing_status;
+    let resource_version = &cluster.metadata.resource_version;
 
     // If not installed.
     if !has_condition(existing_status, INSTALLED_CONDITION, INSTALLED_REASON) {
@@ -183,6 +184,19 @@ async fn handle_upgrade(
 
     // No need to upgrade if the version is the same as the COMPONENT_VERSION.
     if observed == Some(COMPONENT_VERSION) {
+        if existing_status
+            .as_ref()
+            .is_some_and(|s| s.conditions != *conditions)
+        {
+            // Even though only operator writes to TEC, to avoid writing stale conditions, only apply the patch if resourceVersion of the TEC is same as the one recorded here.
+            let patch = kube::api::Patch::Merge(serde_json::json!({
+                "metadata": { "resourceVersion": resource_version },
+                "status": { "conditions": conditions },
+            }));
+            clusters
+                .patch_status(name, &Default::default(), &patch)
+                .await?;
+        }
         return Ok(Some(LONG_REQUEUE));
     }
 
@@ -991,7 +1005,7 @@ mod tests {
         });
     }
 
-    // Tests the installed condition is set to True when the operator version is the same as the component version.
+    // Tests no API calls when the installed condition is set to True, and trustee address is updated.
     #[tokio::test]
     async fn test_reconcile_installed_same_version_returns_long_requeue() {
         let installed = Condition {
@@ -1003,12 +1017,65 @@ mod tests {
             observed_generation: None,
         };
 
+        let trustee_addr_set = Condition {
+            type_: KNOWN_TRUSTEE_ADDRESS_CONDITION.to_string(),
+            status: "True".to_string(),
+            reason: KNOWN_TRUSTEE_ADDRESS_REASON.to_string(),
+            message: String::new(),
+            last_transition_time: Time(Timestamp::now()),
+            observed_generation: None,
+        };
+
         let clos = async |req: Request<Body>, _| panic!("unexpected API call: {req:?}");
 
         count_check!(0, clos, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
-                conditions: Some(vec![installed]),
+                conditions: Some(vec![installed, trustee_addr_set]),
+                observed_operator_version: Some(COMPONENT_VERSION.to_string()),
+            });
+            let result = reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;
+            assert_eq!(result.unwrap(), LONG_REQUEUE);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_installed_same_version_patches_new_trustee_address() {
+        const RESOURCE_VERSION: &str = "42";
+        let clos = async |req: Request<Body>, _| {
+            assert_eq!(req.method(), Method::PATCH);
+            let patch: serde_json::Value =
+                serde_json::from_str(&get_body_string(req).await).unwrap();
+            assert_eq!(patch["metadata"]["resourceVersion"], RESOURCE_VERSION);
+            let status = &patch["status"];
+            assert!(status.get("observedOperatorVersion").is_none());
+
+            let conditions = status["conditions"].as_array().unwrap();
+            assert_eq!(conditions.len(), 2);
+            let address = conditions
+                .iter()
+                .find(|c| c["type"] == KNOWN_TRUSTEE_ADDRESS_CONDITION)
+                .unwrap();
+            assert_eq!(address["reason"], KNOWN_TRUSTEE_ADDRESS_REASON);
+            assert_eq!(address["observedGeneration"], 2);
+            assert!(
+                conditions
+                    .iter()
+                    .any(|c| c["type"] == INSTALLED_CONDITION && c["status"] == "True")
+            );
+            Ok(serde_json::to_string(&dummy_cluster()).unwrap())
+        };
+
+        count_check!(1, clos, |client| {
+            // The address was added to the spec after the generation-1 installation.
+            let mut cluster = dummy_cluster();
+            cluster.metadata.generation = Some(2);
+            cluster.metadata.resource_version = Some(RESOURCE_VERSION.to_string());
+            cluster.status = Some(TrustedExecutionClusterStatus {
+                conditions: Some(vec![
+                    installed_condition(INSTALLED_REASON, Some(1), &None),
+                    known_trustee_address_condition(false, Some(1), &None),
+                ]),
                 observed_operator_version: Some(COMPONENT_VERSION.to_string()),
             });
             let result = reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;

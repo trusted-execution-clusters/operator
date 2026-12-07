@@ -276,11 +276,14 @@ $(YQ): $(LOCALBIN)
 		&& chmod +x $(YQ) \
 		|| $(call go-install-tool,$(YQ),yq,github.com/mikefarah/yq/v4,$(YQ_VERSION))
 
-$(KOPIUM): $(LOCALBIN)
+# Azure CI's glibc is at glib 2.34, while later kopium versions requires more up to date ABI. Falling back to compilation from source if kopium version check fails.
+$(KOPIUM): | $(LOCALBIN)
+	set -o pipefail; \
 	{ curl -fsSL https://github.com/kube-rs/kopium/releases/download/$(KOPIUM_VERSION)/kopium-$(KOPIUM_TARGET).tar.xz \
-		| tar -xJ --strip-components=1 -C $(LOCALBIN) \
-		&& mv $(LOCALBIN)/kopium $(KOPIUM); } \
-		|| $(call cargo-install-tool,$(KOPIUM),kopium,$(KOPIUM_VERSION))
+		| tar -xJ --strip-components=1 -C "$(LOCALBIN)" \
+		&& "$(LOCALBIN)/kopium" --version \
+		&& mv "$(LOCALBIN)/kopium" "$@"; } \
+		|| { rm -f "$(LOCALBIN)/kopium" "$@" && $(call cargo-install-tool,$(KOPIUM),kopium,$(KOPIUM_VERSION)); }
 
 build-tools: $(CONTROLLER_GEN) $(KOPIUM)
 yq: $(YQ)

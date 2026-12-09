@@ -4,7 +4,9 @@
 
 use crate::trustee;
 use compute_pcrs_lib::Pcr;
+use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::api::ObjectMeta;
 use kube::runtime::reflector::{self, Lookup, Store};
@@ -252,6 +254,30 @@ pub fn dummy_ak_secret(name: &str) -> Secret {
             "public_key".to_string(),
             k8s_openapi::ByteString(b"test-ak-public-key".to_vec()),
         )])),
+        ..Default::default()
+    }
+}
+
+pub fn dummy_deployment(name: &str, image_tag: Option<&str>) -> Deployment {
+    Deployment {
+        metadata: kube::api::ObjectMeta {
+            name: Some(name.to_string()),
+            ..Default::default()
+        },
+        spec: Some(DeploymentSpec {
+            template: PodTemplateSpec {
+                spec: Some(PodSpec {
+                    containers: vec![Container {
+                        name: name.to_string(),
+                        image: image_tag.map(|t| format!("registry.example.com/{name}:{t}")),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }

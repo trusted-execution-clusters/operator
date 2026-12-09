@@ -55,16 +55,16 @@ COMPUTE_PCRS_IMAGE=$(REGISTRY)/compute-pcrs:$(TAG)
 REG_SERVER_IMAGE=$(REGISTRY)/registration-server:$(TAG)
 ATTESTATION_KEY_REGISTER_IMAGE=$(REGISTRY)/attestation-key-register:$(TAG)
 
-TRUSTEE_IMAGE ?= quay.io/trusted-execution-clusters/key-broker-service:v0.20.0
+TRUSTEE_IMAGE ?= ghcr.io/confidential-containers/key-broker-service:built-in-as-v0.22.0
 
 # Upgrade tests: released versions to upgrade from (always on quay.io)
 UPGRADE_OLD_REGISTRY ?= quay.io/trusted-execution-clusters
 UPGRADE_OLD_TAG ?= v0.2.2
 UPGRADE_OLD_TRUSTEE_TAG ?= v0.17.0
 
-TEST_IMAGE ?= quay.io/trusted-execution-clusters/fedora-coreos-kubevirt:20260831
-# tagged as 42.20251012.2.0
-APPROVED_IMAGE ?= quay.io/trusted-execution-clusters/fedora-coreos@sha256:6997f51fd27d1be1b5fc2e6cc3ebf16c17eb94d819b5d44ea8d6cf5f826ee773
+# built from/tagged as 45.20261118.3.1
+TEST_IMAGE ?= quay.io/trusted-execution-clusters/fedora-coreos-kubevirt:20261209
+APPROVED_IMAGE ?= quay.io/trusted-execution-clusters/fedora-coreos@sha256:2af29d08585e76b42e720114c1e67fbc60ad0eb0e1f4fc11452a55eded63feb8
 
 BUILD_TYPE ?= release
 IMAGE_BUILD_OPTION ?=

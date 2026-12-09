@@ -3,14 +3,16 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use clap::Parser;
 use compute_pcrs_lib::{rootfs::RootFSTree, *};
 use kube::{Api, Client};
-use std::{fs::File, io::Read};
+use std::{fs::File, fs::read_dir, io::Read, path::Path};
 
 use trusted_cluster_operator_lib::{conditions::COMMITTED_REASON, reference_values::*, *};
+
+const MOK_VARIABLES_DIR: &str = "/reference-values/mok-variables";
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -21,6 +23,22 @@ struct Args {
     /// Image reference
     #[arg(short, long)]
     image: String,
+}
+
+fn available_mok_variables() -> String {
+    let Ok(entries) = read_dir(MOK_VARIABLES_DIR) else {
+        return "unreadable".to_string();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
 }
 
 #[tokio::main]
@@ -41,7 +59,15 @@ async fn main() -> Result<()> {
     let os_id = get_val("ID")?;
     let os_version_id = get_val("VERSION_ID")?;
 
-    let mokvars = format!("/reference-values/mok-variables/{os_id}-{os_version_id}");
+    let mokvars = format!("{MOK_VARIABLES_DIR}/{os_id}-{os_version_id}");
+    if !Path::new(&mokvars).exists() {
+        bail!(
+            "The OS version {os_id}-{os_version_id} is not supported. \
+             This build supports: {}. \
+             Use a compatible OS image ",
+            available_mok_variables()
+        );
+    }
 
     let pcrs = vec![
         compute_pcr4(rootfs_tree.vmlinuz(), rootfs_tree.esp(), false, true),

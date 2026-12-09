@@ -319,6 +319,19 @@ async fn image_add_reconcile(
                 NOT_COMMITTED_REASON_COMPUTING,
             )
         }
+        Ok(NOT_COMMITTED_REASON_FAILED) => {
+            record_event(
+                &ctx.recorder,
+                &image_ref,
+                EventType::Warning,
+                "ComputationFailed",
+                format!("PCR computation for {name} failed, check the compute-pcrs Job"),
+                "Computing",
+                None,
+            )
+            .await;
+            (LONG_REQUEUE, NOT_COMMITTED_REASON_FAILED)
+        }
         Ok(reason) => (LONG_REQUEUE, reason),
         Err(e) => {
             warn!("PCR computation for {name} failed: {e}");
@@ -405,6 +418,24 @@ async fn is_pending(client: &Client, resource_name: &str) -> Result<bool> {
         .is_some_and(|phase| phase == "Pending"))
 }
 
+async fn failed_compute_pcrs_job(client: &Client, boot_image: &str) -> Result<Option<String>> {
+    let job_name = rfc1035(boot_image, PCR_COMMAND_NAME)?;
+    let jobs: Api<Job> = Api::default_namespaced(client.clone());
+    let Some(job) = jobs.get_opt(&job_name).await? else {
+        return Ok(None);
+    };
+    let failed = job
+        .status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c.type_ == "Failed" && c.status == "True")
+        });
+    Ok(failed.then_some(job_name))
+}
+
 pub async fn handle_new_image(
     ctx: &OperatorContext,
     image: &ApprovedImage,
@@ -458,6 +489,14 @@ pub async fn handle_new_image(
         _ => false,
     };
     if should_compute_pcrs {
+        if let Some(job_name) = failed_compute_pcrs_job(&ctx.client, boot_image).await? {
+            warn!(
+                "compute-pcrs Job {job_name} failed for {boot_image}. \
+                 Read the cause with: kubectl logs job/{job_name}. \
+                 Delete the ApprovedImage with --cascade=foreground to retry."
+            );
+            return Ok(NOT_COMMITTED_REASON_FAILED);
+        }
         return compute_fresh_pcrs(ctx.client.clone(), image)
             .await
             .map(|_| NOT_COMMITTED_REASON_COMPUTING);

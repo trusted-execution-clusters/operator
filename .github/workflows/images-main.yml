@@ -12,7 +12,6 @@ permissions:
 
 concurrency:
   group: images-main-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   CONTAINER_CLI: "docker"
@@ -52,6 +51,11 @@ jobs:
 
       - name: "Update floating tag"
         run: |
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has advanced to ${tip::12}; not promoting to latest"
+            exit 0
+          fi
           for image in trusted-cluster-operator compute-pcrs registration-server attestation-key-register; do
             docker tag "$REGISTRY/$image:main-${GITHUB_SHA::12}${{ matrix.tag_suffix }}" \
                        "$REGISTRY/$image:latest${{ matrix.tag_suffix }}"

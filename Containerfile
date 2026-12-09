@@ -4,14 +4,13 @@
 #
 # SPDX-License-Identifier: CC0-1.0
 
-ARG build_type=release
 ARG build_target=operator
 ARG deployment_base=quay.io/fedora/fedora-minimal:43
 
 # Unified builder stage — compiles all binaries in a single cargo invocation.
 FROM ghcr.io/trusted-execution-clusters/buildroot:fedora AS builder
 LABEL project=trusted-cluster-operator
-ARG build_type
+ARG build_type=release
 ARG build_features=default
 ENV OPENSSL_NO_VENDOR=1
 WORKDIR /build

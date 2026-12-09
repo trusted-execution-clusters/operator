@@ -752,7 +752,7 @@ mod tests {
     use kube::client::Body;
 
     use super::*;
-    use crate::test_utils::{store_with, with_related_images};
+    use crate::test_utils::{dummy_deployment, store_with, with_related_images};
     use trusted_cluster_operator_test_utils::mock_client::*;
 
     // Compatibility paths that can be removed after 0.5.
@@ -769,33 +769,6 @@ mod tests {
             major == 0 && minor <= 5,
             "operator version {version} is greater than 0.5, review comments above this test to remove compatibility paths"
         );
-    }
-
-    fn make_deployment(name: &str, image_tag: &str) -> Deployment {
-        use k8s_openapi::api::apps::v1::DeploymentSpec;
-        use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
-
-        Deployment {
-            metadata: kube::api::ObjectMeta {
-                name: Some(name.to_string()),
-                ..Default::default()
-            },
-            spec: Some(DeploymentSpec {
-                template: PodTemplateSpec {
-                    spec: Some(PodSpec {
-                        containers: vec![Container {
-                            name: name.to_string(),
-                            image: Some(format!("registry.example.com/{name}:{image_tag}")),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
     }
 
     fn op_ctx_with_two_tecs(client: Client) -> OperatorContext {
@@ -1174,7 +1147,7 @@ mod tests {
             (1, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // converge_trustee: get_opt Deployment -- found with old image
             (2, &Method::GET) => {
-                let depl = make_deployment(TRUSTEE_DEPLOYMENT, "0.1.0");
+                let depl = dummy_deployment(TRUSTEE_DEPLOYMENT);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
             // generate_trustee_data: ConfigMap already exists

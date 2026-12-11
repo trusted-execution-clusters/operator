@@ -6,10 +6,10 @@
 
 ARG build_type=release
 ARG build_target=operator
-ARG deployment_base=quay.io/fedora/fedora-minimal:43
+ARG deployment_base=registry.access.redhat.com/ubi10/ubi-minimal
 
 # Unified builder stage — compiles all binaries in a single cargo invocation.
-FROM ghcr.io/trusted-execution-clusters/buildroot:fedora AS builder
+FROM ghcr.io/trusted-execution-clusters/buildroot:centos-stream AS builder
 LABEL project=trusted-cluster-operator
 ARG build_type
 ENV OPENSSL_NO_VENDOR=1

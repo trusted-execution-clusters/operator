@@ -4,14 +4,14 @@
 #
 # SPDX-License-Identifier: CC0-1.0
 
-ARG build_type=release
 ARG build_target=operator
 ARG deployment_base=quay.io/fedora/fedora-minimal:43
 
 # Unified builder stage — compiles all binaries in a single cargo invocation.
 FROM ghcr.io/trusted-execution-clusters/buildroot:fedora AS builder
 LABEL project=trusted-cluster-operator
-ARG build_type
+ARG build_type=release
+ARG build_features=default
 ENV OPENSSL_NO_VENDOR=1
 WORKDIR /build
 
@@ -39,7 +39,7 @@ RUN --mount=type=cache,target=/build/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/root/go/pkg/mod \
-    make crds-rs
+    if [ "$build_features" = all ]; then make crds-rs-all-features; else make crds-rs; fi
 
 # In debug builds, pre-build dependencies to avoid full rebuild on source changes.
 RUN --mount=type=cache,target=/build/target \
@@ -55,14 +55,15 @@ COPY attestation-key-register/src attestation-key-register/src
 
 RUN --mount=type=cache,target=/build/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    release_flag="" && \
+    release_flag="" && features_flag="" && \
     if [ "$build_type" = release ]; then release_flag="--release"; fi && \
+    if [ "$build_features" = all ]; then features_flag="--all-features"; fi && \
     cargo build \
       -p operator \
       -p compute-pcrs \
       -p register-server \
       -p attestation-key-register \
-      $release_flag
+      $release_flag $features_flag
 
 RUN --mount=type=cache,target=/build/target \
     profile_dir="debug" && \

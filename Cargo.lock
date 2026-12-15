@@ -2487,18 +2487,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "json-patch"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa295c8f71b9bad32d060e0e145f96dcba0cc6c6171e129646140d1c96b05617"
-dependencies = [
- "jsonptr 0.8.2",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "jsonpath-rust"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2852,7 +2840,7 @@ dependencies = [
  "form_urlencoded",
  "http",
  "jiff 0.2.29",
- "json-patch 4.2.0",
+ "json-patch",
  "k8s-openapi 0.29.0",
  "schemars 1.1.0",
  "serde",
@@ -2903,7 +2891,7 @@ dependencies = [
  "futures",
  "hashbrown 0.16.0",
  "hostname",
- "json-patch 4.2.0",
+ "json-patch",
  "k8s-openapi 0.29.0",
  "kube-client 5.0.0",
  "parking_lot",
@@ -3312,7 +3300,6 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
- "json-patch 5.0.0",
  "jsonptr 0.8.2",
  "jsonwebtoken 12.0.0",
  "jsonwebtoken-openssl",

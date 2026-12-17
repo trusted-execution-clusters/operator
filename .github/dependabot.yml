@@ -47,9 +47,6 @@ updates:
         patterns:
           - "*"
     ignore:
-      - dependency-name: "rand_core"
-        # Block newer versions of rand_core, incompatible
-        versions: [">=0.7"]
       - dependency-name: "blockdev"
         # Newer versions do not parse lsblk -J output correctly, see
         # https://github.com/wiggels/blockdev/pull/4#issuecomment-5572211474

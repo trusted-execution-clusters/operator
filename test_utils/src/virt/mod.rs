@@ -38,13 +38,15 @@ impl VmConfig {
 }
 
 pub fn generate_ssh_key_pair() -> Result<(String, PathBuf)> {
-    use rand_core::OsRng;
-    use ssh_key::{Algorithm, LineEnding, PrivateKey};
+    use ssh_key::private::{KeypairData, RsaKeypair};
+    use ssh_key::{LineEnding, PrivateKey};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command as StdCommand;
 
-    let private_key = PrivateKey::random(&mut OsRng, Algorithm::Rsa { hash: None })?;
+    let rsa_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 4096)?;
+    let keypair = RsaKeypair::try_from(rsa_key)?;
+    let private_key = PrivateKey::try_from(KeypairData::from(keypair))?;
     let private_key_str = private_key.to_openssh(LineEnding::LF)?.to_string();
     let public_key = private_key.public_key();
     let public_key_str = public_key.to_openssh()?;

@@ -16,6 +16,7 @@ N.B KubeVirt requires the cluster to be run as a privileged container on the hos
 Run the tests locally with kind:
 ```bash
 export RUNTIME=docker
+export CONTAINER_CLI=docker
 make cluster-up
 export REGISTRY=localhost:5000/trusted-execution-clusters
 export TAG=latest

@@ -12,7 +12,6 @@ named_test! {
     async fn install_operator() -> anyhow::Result<()> {
         let test_ctx = setup!().await?;
         test_ctx.info(format!("Operator installed successfully in {}", test_ctx.namespace()));
-        test_ctx.info(format!("To remove it, run make cluster-cleanup NAMESPACE={}", test_ctx.namespace()));
         Ok(())
     }
 }

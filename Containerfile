@@ -15,7 +15,7 @@ ARG build_features=default
 ENV OPENSSL_NO_VENDOR=1
 WORKDIR /build
 
-COPY Makefile Cargo.toml Cargo.lock go.mod go.sum .
+COPY Makefile Cargo.toml Cargo.lock go.mod go.sum ./
 
 COPY api api
 COPY lib lib
@@ -37,7 +37,7 @@ RUN sed -i 's/members = .*/members = ["lib", "operator", "compute-pcrs", "regist
 
 RUN --mount=type=cache,target=/build/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,id=trusted-cluster-operator-go-build,target=/root/.cache/go-build \
     --mount=type=cache,target=/root/go/pkg/mod \
     if [ "$build_features" = all ]; then make crds-rs-all-features; else make crds-rs; fi
 

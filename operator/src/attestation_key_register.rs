@@ -271,10 +271,13 @@ async fn approve_ak(ak: &AttestationKey, machine: &Machine, ctx: &OperatorContex
 
     let secret_name = name.clone();
     let obj_ref = ObjectRef::new(&secret_name).within(client.default_namespace());
-    let secret_exists = ctx.secret_store.get(&obj_ref).is_some();
+    let cached_secret = ctx.secret_store.get(&obj_ref);
 
     let secrets: Api<Secret> = Api::default_namespaced(client.clone());
-    if !secret_exists {
+    if let Some(secret) = cached_secret {
+        // Ensures the AttestationKey secret has the label the secret controller watches on.
+        ensure_secret_label(&secrets, &secret_name, &secret).await?;
+    } else {
         let public_key_data = ByteString(ak.spec.public_key.as_bytes().to_vec());
         let data = BTreeMap::from([("public_key".to_string(), public_key_data)]);
 
@@ -297,9 +300,6 @@ async fn approve_ak(ak: &AttestationKey, machine: &Machine, ctx: &OperatorContex
 
         create_or_info_if_exists(client.clone(), &secret).await?;
         info!("Created secret {secret_name} for attestation key {name} with finalizer");
-    } else {
-        // Ensures the AttestationKey secret has the label the secret controller watches on.
-        ensure_secret_label(&secrets, &secret_name).await?;
     }
 
     let machine_condition =
@@ -320,10 +320,7 @@ async fn approve_ak(ak: &AttestationKey, machine: &Machine, ctx: &OperatorContex
 }
 
 // Secrets created by older operator versions lack the label, as older operator versions watched all secrets, without label filters.
-async fn ensure_secret_label(secrets: &Api<Secret>, name: &str) -> Result<()> {
-    let Some(secret) = secrets.get_opt(name).await? else {
-        return Ok(());
-    };
+async fn ensure_secret_label(secrets: &Api<Secret>, name: &str, secret: &Secret) -> Result<()> {
     let has_label = secret
         .metadata
         .labels

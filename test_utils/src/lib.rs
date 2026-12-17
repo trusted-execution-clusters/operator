@@ -18,6 +18,8 @@ use kube::{Api, Client};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, env, sync::Once, time::Duration};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -510,6 +512,8 @@ pub struct TestContext {
     test_name: String,
     #[cfg(not(feature = "openshift"))]
     delayed_approved_image: bool,
+    // Prevent multiple clones of test context having different instances of cleanup_hint.
+    cleanup_hint: Arc<CleanupHint>,
 }
 
 impl TestContext {
@@ -548,6 +552,7 @@ impl TestContext {
             test_name: test_name.to_string(),
             #[cfg(not(feature = "openshift"))]
             delayed_approved_image,
+            cleanup_hint: Arc::new(CleanupHint::new(&namespace)),
         };
 
         let manifests_dir = ctx.create_temp_manifests_dir()?;
@@ -555,6 +560,8 @@ impl TestContext {
         ctx.manifests_dir = manifests_dir;
 
         ctx.create_namespace().await?;
+
+        ctx.cleanup_hint.display_hint.store(true, Ordering::Relaxed);
         ctx.apply_operator_manifests(approved_images, container_image_overrides)
             .await?;
 
@@ -578,6 +585,7 @@ impl TestContext {
             test_name: test_name.to_string(),
             #[cfg(not(feature = "openshift"))]
             delayed_approved_image,
+            cleanup_hint: Arc::new(CleanupHint::new(&namespace)),
         };
         Ok(ctx)
     }
@@ -615,6 +623,8 @@ impl TestContext {
         poller.poll_async(chk).await?;
         self.info("Checks completed: No resources or finalizer secrets found");
         self.cleanup_namespace().await?;
+        // After namespace has been cleaned up succesfully, this hint is no longer needed.
+        self.cleanup_hint.display_hint.store(false, Ordering::Relaxed);
         self.info(format!("Namespace {} deleted", self.test_namespace));
         self.cleanup_manifests_dir()?;
         self.info(format!(
@@ -1289,6 +1299,36 @@ impl TestContext {
                 }
             })
             .await
+    }
+}
+
+// Prints a cleanup hint if the test namespace was created but cleanup() never completed.
+struct CleanupHint {
+    namespace: String,
+    // &self in cleanup is immutable, AtomicBool is required for interior mutability to prevent races.
+    display_hint: AtomicBool,
+}
+
+impl CleanupHint {
+    fn new(namespace: &str) -> Self {
+        Self {
+            namespace: namespace.to_string(),
+            display_hint: AtomicBool::new(false),
+        }
+    }
+}
+
+// when test ctx goes out of scope, cleanup hint goes out of scope as well which calls this destructor.
+impl Drop for CleanupHint {
+    fn drop(&mut self) {
+        // Only display the hint when atomicbool is true.
+        if self.display_hint.load(Ordering::Relaxed) {
+            eprintln!(
+                "Test failed, please run `make cluster-cleanup NAMESPACE={}` to delete the namespace. \
+                 The TEC must be deleted first so the operator can reconcile and remove the finalizers.",
+                self.namespace
+            );
+        }
     }
 }
 

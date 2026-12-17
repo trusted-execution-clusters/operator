@@ -54,6 +54,8 @@ const COMPONENT_VERSION: &str = match option_env!("COMPONENT_VERSION") {
 /// exec/attach operations without traffic for more than 5 minutes, but we do not use those.
 const KUBE_READ_TIMEOUT: Duration = Duration::from_secs(295);
 
+const CACHE_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Data shared by every reconcile-phase handler. ctx is passed in each handler, and clusters is derived from it.
 struct ReconcileState {
     name: String,
@@ -326,11 +328,13 @@ async fn install_components(client: &Client, cluster: &TrustedExecutionCluster) 
 }
 
 // Each time there is a operator upgrade, all approved images are invalidated to trigger PCR recomputation.
-async fn invalidate_all_approved_images(client: &Client) -> Result<()> {
+async fn invalidate_all_approved_images(ctx: &OperatorContext) -> Result<()> {
+    let client = &ctx.client;
+    // Startup cache sync is best-effort; a missed image would silently keep stale PCRs.
+    sync_cache(&ctx.image_store, "ApprovedImage", CACHE_SYNC_TIMEOUT).await?;
     let images: Api<ApprovedImage> = Api::default_namespaced(client.clone());
-    let image_list = images.list(&Default::default()).await?;
 
-    for image in image_list.items {
+    for image in ctx.image_store.state() {
         let name = match image.metadata.name.as_ref() {
             Some(n) => n.clone(),
             None => continue,
@@ -457,7 +461,7 @@ async fn converge_trustee(
     .await
     .context("Trustee pod failed to become ready after upgrade")?;
 
-    invalidate_all_approved_images(client)
+    invalidate_all_approved_images(ctx)
         .await
         .context("Failed to invalidate ApprovedImages during Trustee upgrade")?;
 
@@ -635,8 +639,6 @@ async fn main() -> Result<()> {
     let kube_client = Client::try_from(config)?;
     info!("trusted execution clusters operator");
 
-    const CACHE_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
-
     // Create all reflector stores and spawn background watchers.
     let (tec_store, tec_writer) = reflector::store::<TrustedExecutionCluster>();
     let (cm_store, cm_writer) = reflector::store::<ConfigMap>();
@@ -737,7 +739,6 @@ mod tests {
     use k8s_openapi::api::apps::v1::Deployment;
     use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
     use k8s_openapi::{apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp};
-    use kube::api::ObjectList;
     use kube::client::Body;
 
     use super::*;
@@ -1208,7 +1209,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalidate_clears_pcrs_but_keeps_conditions() {
-        let clos = async |req: Request<Body>, ctr| {
+        fn committed_image() -> ApprovedImage {
             let mut image = mock_approved_image("img1", false);
             let committed = Condition {
                 type_: COMMITTED_CONDITION.to_string(),
@@ -1219,17 +1220,13 @@ mod tests {
                 observed_generation: None,
             };
             image.status.as_mut().unwrap().conditions = Some(vec![committed]);
+            image
+        }
+        let clos = async |req: Request<Body>, ctr| {
+            let image = committed_image();
             match (ctr, req.method()) {
-                (0, &Method::GET) => {
-                    let list = ObjectList {
-                        items: vec![image],
-                        types: Default::default(),
-                        metadata: Default::default(),
-                    };
-                    Ok(serde_json::to_string(&list).unwrap())
-                }
-                (1, &Method::DELETE) => Err(StatusCode::NOT_FOUND),
-                (2, &Method::PATCH) => {
+                (0, &Method::DELETE) => Err(StatusCode::NOT_FOUND),
+                (1, &Method::PATCH) => {
                     let body = get_body_string(req).await;
                     assert!(
                         body.contains(NOT_COMMITTED_REASON_COMPUTING),
@@ -1248,8 +1245,10 @@ mod tests {
             }
         };
 
-        count_check!(3, clos, |client| {
-            invalidate_all_approved_images(&client)
+        count_check!(2, clos, |client| {
+            let mut ctx = OperatorContext::new(client);
+            ctx.image_store = store_with(vec![committed_image()]);
+            invalidate_all_approved_images(&ctx)
                 .await
                 .expect("invalidate should succeed");
         });

@@ -267,7 +267,7 @@ pub async fn launch_keygen_controller(ctx: Arc<OperatorContext>) {
 }
 
 /// Delete Machine with providerID matches the given Node's providerID.
-async fn delete_machines_for_node(client: Client, node: &Node) -> Result<()> {
+async fn delete_machines_for_node(ctx: &OperatorContext, node: &Node) -> Result<()> {
     let provider_id = match node.spec.as_ref().and_then(|s| s.provider_id.as_deref()) {
         Some(id) => id,
         None => {
@@ -276,20 +276,15 @@ async fn delete_machines_for_node(client: Client, node: &Node) -> Result<()> {
         }
     };
 
-    let machines: Api<Machine> = Api::default_namespaced(client);
-    let list = match machines.list(&Default::default()).await {
-        Ok(list) => list,
-        Err(e) => {
-            warn!("Failed to list Machines: {e:#}");
-            return Ok(());
-        }
-    };
+    let machines: Api<Machine> = Api::default_namespaced(ctx.client.clone());
+    let matching = ctx
+        .machine_store
+        .state()
+        .into_iter()
+        .filter(|m| m.spec.provider_id.as_deref() == Some(provider_id));
 
     let mut deleted = false;
-    for machine in list.items {
-        if machine.spec.provider_id.as_deref() != Some(provider_id) {
-            continue;
-        }
+    for machine in matching {
         let Some(name) = machine.metadata.name.as_deref() else {
             continue;
         };
@@ -316,7 +311,7 @@ async fn node_reconcile(
         match ev {
             Event::Apply(_) => Ok(Action::await_change()),
 
-            Event::Cleanup(node) => delete_machines_for_node(ctx.client.clone(), &node)
+            Event::Cleanup(node) => delete_machines_for_node(&ctx, &node)
                 .await
                 .map(|_| LONG_REQUEUE)
                 .map_err(|e| finalizer::Error::<ControllerError>::CleanupFailed(e.into())),
@@ -338,9 +333,9 @@ pub async fn launch_node_controller(ctx: Arc<OperatorContext>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::store_with;
     use http::{Method, Request, StatusCode};
     use k8s_openapi::api::core::v1::NodeSpec;
-    use kube::api::ObjectList;
     use trusted_cluster_operator_lib::MachineSpec;
     use trusted_cluster_operator_test_utils::mock_client::*;
     use trusted_cluster_operator_test_utils::test_error_method;
@@ -373,14 +368,6 @@ mod tests {
         }
     }
 
-    fn machine_list(items: Vec<Machine>) -> ObjectList<Machine> {
-        ObjectList {
-            types: Default::default(),
-            metadata: Default::default(),
-            items,
-        }
-    }
-
     #[tokio::test]
     async fn test_create_reg_server_depl_success() {
         let clos =
@@ -409,47 +396,47 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_machines_for_node_no_provider_id() {
-        let clos = async |_, _| Ok(serde_json::to_string(&machine_list(vec![])).unwrap());
+        let clos = async |req: Request<_>, _| panic!("unexpected API interaction: {req:?}");
         count_check!(0, clos, |client| {
             let node = node_with_provider_id(None);
-            let err = delete_machines_for_node(client, &node).await.unwrap_err();
+            let ctx = OperatorContext::new(client);
+            let err = delete_machines_for_node(&ctx, &node).await.unwrap_err();
             assert!(err.to_string().contains("has no providerID"));
         });
     }
 
-    // A matching Machine is listed and then deleted (one GET, one DELETE).
+    // A matching Machine is found in the cache and deleted (one DELETE).
     #[tokio::test]
     async fn test_delete_machines_for_node_deletes_match() {
         let clos = async |req: Request<_>, _| {
             let machine = machine_with_provider_id("machine-1", "azure:///vm-1");
-            if req.method() == Method::GET {
-                Ok(serde_json::to_string(&machine_list(vec![machine])).unwrap())
-            } else if req.method() == Method::DELETE {
+            if req.method() == Method::DELETE {
                 Ok(serde_json::to_string(&machine).unwrap())
-            } else {
-                panic!("unexpected API interaction: {req:?}")
-            }
-        };
-        count_check!(2, clos, |client| {
-            let node = node_with_provider_id(Some("azure:///vm-1"));
-            assert!(delete_machines_for_node(client, &node).await.is_ok());
-        });
-    }
-
-    // No Machine matches the Node's providerID: list only, no delete, still Ok.
-    #[tokio::test]
-    async fn test_delete_machines_for_node_no_match() {
-        let clos = async |req: Request<_>, _| {
-            if req.method() == Method::GET {
-                let other = machine_with_provider_id("machine-other", "azure:///vm-other");
-                Ok(serde_json::to_string(&machine_list(vec![other])).unwrap())
             } else {
                 panic!("unexpected API interaction: {req:?}")
             }
         };
         count_check!(1, clos, |client| {
             let node = node_with_provider_id(Some("azure:///vm-1"));
-            assert!(delete_machines_for_node(client, &node).await.is_ok());
+            let mut ctx = OperatorContext::new(client);
+            ctx.machine_store = store_with(vec![
+                machine_with_provider_id("machine-1", "azure:///vm-1"),
+                machine_with_provider_id("machine-other", "azure:///vm-other"),
+            ]);
+            assert!(delete_machines_for_node(&ctx, &node).await.is_ok());
+        });
+    }
+
+    // No cached Machine matches the Node's providerID: no API interaction, still Ok.
+    #[tokio::test]
+    async fn test_delete_machines_for_node_no_match() {
+        let clos = async |req: Request<_>, _| panic!("unexpected API interaction: {req:?}");
+        count_check!(0, clos, |client| {
+            let node = node_with_provider_id(Some("azure:///vm-1"));
+            let mut ctx = OperatorContext::new(client);
+            let other = machine_with_provider_id("machine-other", "azure:///vm-other");
+            ctx.machine_store = store_with(vec![other]);
+            assert!(delete_machines_for_node(&ctx, &node).await.is_ok());
         });
     }
 }

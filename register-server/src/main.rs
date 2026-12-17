@@ -199,6 +199,7 @@ fn generate_ignition(
     };
 
     let luks_root = "root";
+    let luks_label = "luks-root";
 
     let mut fs = Filesystem::new(format!("/dev/mapper/{luks_root}"));
     fs.format = Some("ext4".to_string());
@@ -215,7 +216,7 @@ fn generate_ignition(
         ..Default::default()
     });
     luks.device = Some(format!("/dev/disk/by-partlabel/{luks_root}"));
-    luks.label = Some(luks_root.to_string());
+    luks.label = Some(luks_label.to_string());
     luks.wipe_volume = Some(true);
 
     let mut bind_unit = Unit::new("bind.service".to_string());
@@ -427,7 +428,7 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_machine, EndpointInfo, Machine};
+    use super::{create_machine, generate_ignition, EndpointInfo, Machine};
     use http::{Method, Request, StatusCode};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
     use kube::api::ObjectList;
@@ -499,6 +500,47 @@ mod tests {
     async fn test_get_public_trustee_error() {
         let clos = async |c| EndpointInfo::create(c).await.map(|_| ());
         test_error_method!(clos, Method::GET);
+    }
+
+    fn dummy_endpoint_info() -> EndpointInfo {
+        EndpointInfo {
+            trustee_addr: "trustee.test:8080".to_string(),
+            trustee_ca_cert: None,
+            ak_registration_addr: Some("ak.test:8080".to_string()),
+            ak_registration_ca_cert: None,
+        }
+    }
+
+    #[test]
+    fn test_generate_ignition_root_labels_are_distinct() {
+        let config = generate_ignition("test-id", &dummy_endpoint_info(), "rs.test:8080", None);
+        let storage = config.storage.expect("ignition declares storage");
+        let filesystems = storage.filesystems.expect("ignition declares a filesystem");
+        let luks_devices = storage.luks.expect("ignition declares a LUKS device");
+        assert_eq!(filesystems.len(), 1);
+        assert_eq!(luks_devices.len(), 1);
+        let fs = &filesystems[0];
+        let luks = &luks_devices[0];
+
+        assert_ne!(
+            luks.label, fs.label,
+            "a shared label makes /dev/disk/by-label/root ambiguous"
+        );
+        assert_eq!(
+            fs.device,
+            format!("/dev/mapper/{}", luks.name),
+            "the filesystem must sit on the mapper node that Ignition creates"
+        );
+        assert_eq!(
+            fs.label.as_deref(),
+            Some("root"),
+            "growfs selects the filesystem with .label == \"root\""
+        );
+        assert_eq!(
+            luks.device.as_deref(),
+            Some("/dev/disk/by-partlabel/root"),
+            "the container is addressed by partition label, not filesystem label"
+        );
     }
 
     fn dummy_machine() -> Machine {

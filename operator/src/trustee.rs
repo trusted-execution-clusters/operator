@@ -72,7 +72,7 @@ struct ReferenceValue {
     pub value: serde_json::Value,
 }
 
-/// PCR registers compared by tpm.rego.
+/// PCR registers compared by the attestation policy.
 /// This is required to update reference values once a image is disallowed.
 /// reference values can only be updated, not deleted.
 /// on image disallow, we need to force update the reference values with the empty array.
@@ -242,7 +242,10 @@ pub async fn sync_resource_policy(ctx: &OperatorContext) -> Result<()> {
 pub async fn sync_attestation_policy(ctx: &OperatorContext) -> Result<()> {
     let auth_token = get_auth_key_token(ctx)?;
     let (url, certs) = get_kbs_connection(ctx)?;
-    let policy = include_str!("tpm.rego");
+    #[allow(unused_mut)]
+    let mut policy = include_str!("attestation.rego").to_string();
+    #[cfg(feature = "tpm-attestation")]
+    policy.push_str(include_str!("tpm.rego"));
     info!("Sending attestation policy to KBS API...");
     kbs_client::set_attestation_policy(
         &url,

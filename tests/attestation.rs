@@ -11,9 +11,10 @@ use anyhow::{Context, Result};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::Api;
 use std::time::Duration;
-use trusted_cluster_operator_lib::{AttestationKey, Machine, TrustedExecutionCluster};
+use trusted_cluster_operator_lib::{*, endpoints::*};
 use trusted_cluster_operator_test_utils::constants::APPROVED_IMAGE_NAME;
 use trusted_cluster_operator_test_utils::virt::{self, VmBackend};
+use trusted_cluster_operator_test_utils::tls::{ATT_REG_CERT, REG_CERT, renew_certificate};
 use trusted_cluster_operator_test_utils::{Poller, wait_for_event};
 use tokio::time::timeout;
 use kube::runtime::wait::await_condition;
@@ -182,9 +183,9 @@ async fn test_parallel_vm_attestation() -> anyhow::Result<()> {
 }
 
 virt_test! {
-async fn test_vm_reboot_attestation() -> anyhow::Result<()> {
+async fn test_vm_reboot() -> anyhow::Result<()> {
     let test_ctx = setup!().await?;
-    test_ctx.info("Testing VM reboot - VM should successfully boot after multiple reboots");
+    test_ctx.info("Testing VM reboot - VM should be able to reboot, and not boot after its Machine CRD was removed");
     let vm_name = "test-coreos-reboot";
     let att_ctx = SingleAttestationContext::new(vm_name, &test_ctx).await?;
 
@@ -214,18 +215,6 @@ async fn test_vm_reboot_attestation() -> anyhow::Result<()> {
     test_ctx.info(format!(
         "VM successfully rebooted {num_reboots} times with encrypted root device maintained"
     ));
-    att_ctx.cleanup().await?;
-    test_ctx.cleanup().await?;
-    Ok(())
-}
-}
-
-virt_test! {
-async fn test_vm_reboot_delete_machine() -> anyhow::Result<()> {
-    let test_ctx = setup!().await?;
-    test_ctx.info("Testing Machine deletion - VM should no longer boot successfully when its Machine CRD was removed");
-    let vm_name = "test-coreos-delete";
-    let att_ctx = SingleAttestationContext::new(vm_name, &test_ctx).await?;
 
     let machines: Api<Machine> = Api::namespaced(test_ctx.client().clone(), test_ctx.namespace());
     let list = machines.list(&Default::default()).await?;
@@ -237,8 +226,9 @@ async fn test_vm_reboot_delete_machine() -> anyhow::Result<()> {
     let boot_id = att_ctx.backend.get_boot_id().await?;
     let _reboot_result = att_ctx.backend.ssh_exec("sudo systemctl reboot").await;
 
-    test_ctx.info("Waiting for SSH access after machine removal");
-    let wait = att_ctx.backend.wait_for_vm_ssh_ready(scaled_timeout(300), Some(&boot_id)).await;
+    test_ctx.info("Waiting for lack of SSH access after machine removal");
+    // Use unscaled timeout. Larger timeouts cause a lot of waiting time because we expect to not boot.
+    let wait = att_ctx.backend.wait_for_vm_ssh_ready(360, Some(&boot_id)).await;
     assert!(wait.is_err());
 
     att_ctx.cleanup().await?;
@@ -248,41 +238,71 @@ async fn test_vm_reboot_delete_machine() -> anyhow::Result<()> {
 }
 
 virt_test! {
-async fn test_vm_restart_operator_existing() -> anyhow::Result<()> {
+async fn test_vm_restart_operator() -> anyhow::Result<()> {
     let test_ctx = setup!().await?;
-    test_ctx.info("Testing operator restart - existing VM should still boot");
-    let vm_name = "test-coreos-operator-restart-existing";
-    let att_ctx = SingleAttestationContext::new(vm_name, &test_ctx).await?;
-
-    let deployments: Api<Deployment> =
-        Api::namespaced(test_ctx.client().clone(), test_ctx.namespace());
-    deployments.restart("trusted-cluster-operator").await?;
-
-    let boot_id = att_ctx.backend.get_boot_id().await?;
-    let _reboot_result = att_ctx.backend.ssh_exec("sudo systemctl reboot").await;
-
-    test_ctx.info("Waiting for SSH access after operator restart & reboot");
-    let wait = att_ctx.backend.wait_for_vm_ssh_ready(scaled_timeout(300), Some(&boot_id)).await;
-    assert!(wait.is_ok());
-
-    att_ctx.cleanup().await?;
-    test_ctx.cleanup().await?;
-    Ok(())
-}
-}
-
-virt_test! {
-async fn test_vm_restart_operator_new() -> anyhow::Result<()> {
-    let test_ctx = setup!().await?;
-    test_ctx.info("Testing operator restart - new VM should boot");
-    let vm_name = "test-coreos-operator-restart-new";
+    test_ctx.info("Testing operator restart - existing and new VMs should boot");
+    let existing_name = "test-coreos-operator-restart-existing";
+    let existing_ctx = SingleAttestationContext::new(existing_name, &test_ctx).await?;
 
     let deployments: Api<Deployment> =
         Api::namespaced(test_ctx.client().clone(), test_ctx.namespace());
     deployments.restart("trusted-cluster-operator").await?;
     test_ctx.info("Restarted operator deployment");
 
-    let att_ctx = SingleAttestationContext::new(vm_name, &test_ctx).await?;
+    let new_name = "test-coreos-operator-restart-new";
+    let new_ctx = SingleAttestationContext::new(new_name, &test_ctx).await?;
+
+    let boot_id = existing_ctx.backend.get_boot_id().await?;
+    let _reboot_result = existing_ctx.backend.ssh_exec("sudo systemctl reboot").await;
+
+    test_ctx.info("Waiting for SSH access after operator restart & reboot");
+    let wait = existing_ctx.backend.wait_for_vm_ssh_ready(scaled_timeout(300), Some(&boot_id)).await;
+    assert!(wait.is_ok());
+
+    existing_ctx.cleanup().await?;
+    new_ctx.cleanup().await?;
+    test_ctx.cleanup().await?;
+    Ok(())
+}
+}
+
+virt_test! {
+async fn test_vm_boot_after_cert_renewal() -> anyhow::Result<()> {
+    fn tls_revision(deployment: &Deployment) -> Option<&str> {
+        let metadata = deployment.spec.as_ref()?.template.metadata.as_ref()?;
+        let version = metadata.annotations.as_ref()?.get(TLS_REVISION);
+        version.map(String::as_str)
+    }
+
+    let test_ctx = setup!().await?;
+    let client = test_ctx.client();
+    let namespace = test_ctx.namespace();
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+
+    for (cert, deployment) in [
+        (REG_CERT, REGISTER_SERVER_DEPLOYMENT),
+        (ATT_REG_CERT, ATTESTATION_KEY_REGISTER_DEPLOYMENT),
+    ] {
+        let initial = deployments.get(deployment).await?;
+        let revision = tls_revision(&initial)
+            .with_context(|| format!("{deployment} has no initial TLS revision"))?;
+        let info = format!("Renewing {cert} and waiting for {deployment} rollout");
+        test_ctx.info(info);
+        renew_certificate(client, namespace, cert).await?;
+
+        let done = |depl: Option<&Deployment>| {
+            let new = |d| tls_revision(d).is_some_and(|new| new != revision);
+            depl.is_some_and(|d| new(d) && deployment_rollout_complete(d))
+        };
+        let rolled_out = await_condition(deployments.clone(), deployment, done);
+        let ctx = format!("waiting for {deployment} to roll out its renewed TLS certificate");
+        let result = timeout(scaled_duration(300), rolled_out).await;
+        result.context(ctx)??;
+    }
+
+    let att_ctx = SingleAttestationContext::new("test-coreos-renewed-tls", &test_ctx).await?;
+    let result = att_ctx.verify_encrypted_root().await;
+    result.context(ENCRYPTED_ROOT_CTX)?;
     att_ctx.cleanup().await?;
     test_ctx.cleanup().await?;
     Ok(())

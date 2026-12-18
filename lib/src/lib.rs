@@ -2,10 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+pub mod block_device;
 pub mod conditions;
 pub mod endpoints;
 pub mod images;
 pub mod reference_values;
+pub mod trustee_certs;
 
 mod kopium;
 #[allow(clippy::all)]
@@ -33,14 +35,25 @@ use conditions::*;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::ObjectReference;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference, Time};
+use kube::runtime::controller::Action;
 use kube::runtime::events::{Event as K8sEvent, EventType, Recorder};
 use kube::runtime::wait::await_condition;
 use kube::{Api, Client, Resource};
+use std::fmt::{Debug, Display};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Finalizer added to the Secret backing an AttestationKey.
 pub const ATTESTATION_KEY_SECRET_FINALIZER: &str =
     "trusted-execution-clusters.io/attestationkey-secret-finalizer";
+/// Path where the machine daemon's DaemonSet mounts the node's root filesystem
+pub const MACHINE_DAEMON_HOST_ROOT: &str = "/host";
+/// Name of operator-managed Trustee TLS secret
+pub const MANAGED_TRUSTEE_TLS: &str = "trustee-serving-tls";
+/// Label to be added to confidential nodes
+pub const MACHINE_NODE_LABEL: &str = "trusted-execution-clusters.io/machine";
+/// Deployment annotation for the TLS revision used
+pub const TLS_REVISION: &str = "trusted-execution-clusters.io/tls-revision";
 
 #[macro_export]
 macro_rules! update_status {
@@ -50,6 +63,33 @@ macro_rules! update_status {
             .map_err(Into::<anyhow::Error>::into)
     }}
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControllerError {
+    #[error("{0}")]
+    Anyhow(#[from] anyhow::Error),
+}
+
+pub fn env_logger_init() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+}
+
+pub fn controller_error_policy<R, E: Display, C>(_obj: Arc<R>, error: &E, _ctx: Arc<C>) -> Action {
+    log::error!("{error}");
+    Action::requeue(Duration::from_secs(60))
+}
+
+pub async fn controller_info<T: Debug, E: Debug>(res: Result<T, E>) {
+    match res {
+        Ok(o) => log::info!("reconciled {o:?}"),
+        Err(e) => log::info!("reconcile failed: {e:?}"),
+    }
+}
+
+/// As per kube-rs docs, it's possible to miss events and requeue_after = None should only be used
+/// when it is known another requeue is imminent. Use this requeue duration for cases where no
+/// further action is usually needed, but eventual consistency is desired.
+pub const LONG_REQUEUE: Action = Action::requeue(Duration::from_hours(1));
 
 pub fn condition_status(status: bool) -> String {
     match status {
@@ -133,6 +173,30 @@ pub fn committed_condition(
             }
             NOT_COMMITTED_REASON_PENDING => "Pod is pending, check pods for details",
             NOT_COMMITTED_REASON_FAILED => "Computation failed, check operator log for details",
+            _ => "",
+        }
+        .to_string(),
+        last_transition_time: transition_time(existing_status, type_, &status),
+        status,
+        observed_generation: generation,
+    }
+}
+
+pub fn certs_updated_condition(
+    reason: &str,
+    generation: Option<i64>,
+    existing_status: &Option<MachineStatus>,
+) -> Condition {
+    let status = condition_status(reason == CERTS_UPDATED_REASON);
+    let type_ = CERTS_UPDATED_CONDITION;
+    Condition {
+        type_: type_.to_string(),
+        reason: reason.to_string(),
+        message: match reason {
+            CERTS_UPDATING_REASON => "Updating the Clevis header to match trustee-certs",
+            CERTS_UPDATE_FAILED_REASON => {
+                "Failed to update the Clevis header, check machine daemon logs for details"
+            }
             _ => "",
         }
         .to_string(),

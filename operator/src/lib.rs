@@ -11,16 +11,16 @@
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{ConfigMap, Secret, SecretVolumeSource, Volume, VolumeMount};
+use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
 use kube::runtime::events::{Recorder, Reporter};
 use kube::runtime::reflector::{self, Store};
 use kube::runtime::watcher::watcher;
-use kube::{Api, Client, runtime::controller::Action};
+use kube::{Api, Client};
 use kube::{Resource, ResourceExt};
 use log::{info, warn};
-use std::fmt::{Debug, Display};
+use std::fmt::Debug;
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
@@ -35,6 +35,9 @@ use trusted_cluster_operator_lib::machineconfigs::MachineConfig;
 use trusted_cluster_operator_lib::{
     ApprovedImage, AttestationKey, Machine, TrustedExecutionCluster,
 };
+pub use trusted_cluster_operator_lib::{
+    ControllerError, LONG_REQUEUE, controller_error_policy, controller_info,
+};
 
 /// Unified context shared across all controllers.
 /// Stores give local cache access to avoid repeated API-server reads.
@@ -48,6 +51,7 @@ pub struct OperatorContext {
     pub secret_store: Store<Secret>,
     pub image_store: Store<ApprovedImage>,
     pub deployment_store: Store<Deployment>,
+    pub daemon_image: String,
     #[cfg(feature = "openshift")]
     pub mc_store: Store<MachineConfig>,
     #[cfg(feature = "openshift")]
@@ -67,6 +71,7 @@ impl OperatorContext {
             secret_store: reflector::store().0,
             image_store: reflector::store().0,
             deployment_store: reflector::store().0,
+            daemon_image: String::new(),
             #[cfg(feature = "openshift")]
             mc_store: reflector::store().0,
             #[cfg(feature = "openshift")]
@@ -85,24 +90,6 @@ impl OperatorContext {
             ));
         }
         Ok(state.into_iter().next().map(Arc::unwrap_or_clone))
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ControllerError {
-    #[error("{0}")]
-    Anyhow(#[from] anyhow::Error),
-}
-
-pub fn controller_error_policy<R, E: Display, C>(_obj: Arc<R>, error: &E, _ctx: Arc<C>) -> Action {
-    log::error!("{error}");
-    Action::requeue(Duration::from_secs(60))
-}
-
-pub async fn controller_info<T: Debug, E: Debug>(res: Result<T, E>) {
-    match res {
-        Ok(o) => info!("reconciled {o:?}"),
-        Err(e) => info!("reconcile failed: {e:?}"),
     }
 }
 
@@ -138,44 +125,6 @@ where
 
 pub const KIND_LABEL_KEY: &str = "kind";
 pub const TLS_DIR: &str = "/etc/tls";
-/// As per kube-rs docs, it's possible to miss events and requeue_after = None should only be used
-/// when it is known another requeue is imminent. Use this requeue duration for cases where no
-/// further action is usually needed, but eventual consistency is desired.
-pub const LONG_REQUEUE: Action = Action::requeue(Duration::from_hours(1));
-
-/// Reads a TLS certificate secret and returns the Volume and VolumeMount for it.
-/// Returns None if the secret name is not provided or the secret does not exist.
-pub async fn read_certificate(
-    client: Client,
-    secret_name: &Option<String>,
-) -> Result<Option<(Volume, VolumeMount)>> {
-    let secrets: Api<Secret> = Api::default_namespaced(client.clone());
-    if secret_name.is_none() {
-        return Ok(None);
-    }
-    let secret_name = secret_name.as_ref().unwrap();
-    let secret = secrets.get(secret_name).await;
-
-    if secret.is_err() {
-        warn!("Certificate secret {secret_name} was provided, but could not be retrieved");
-        return Ok(None);
-    }
-
-    let volume = Volume {
-        name: secret_name.clone(),
-        secret: Some(SecretVolumeSource {
-            secret_name: Some(secret_name.clone()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let volume_mount = VolumeMount {
-        name: secret_name.clone(),
-        mount_path: TLS_DIR.to_string(),
-        ..Default::default()
-    };
-    Ok(Some((volume, volume_mount)))
-}
 
 pub fn spawn_reflector<K>(writer: reflector::store::Writer<K>, client: Client, name: &'static str)
 where

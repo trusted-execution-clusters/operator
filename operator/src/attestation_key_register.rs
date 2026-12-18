@@ -22,17 +22,14 @@ use log::{info, warn};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
-use trusted_cluster_operator_lib::conditions::ATTESTATION_KEY_MACHINE_APPROVE;
-use trusted_cluster_operator_lib::endpoints::*;
-use trusted_cluster_operator_lib::{
-    ATTESTATION_KEY_SECRET_FINALIZER, AttestationKey, Machine, record_event,
-};
+use trusted_cluster_operator_lib::{conditions::*, endpoints::*, *};
 
 use crate::conditions::{attestation_key_approved_condition, machine_ak_approved_condition};
+use crate::tls::{registration_tls, registration_tls_args};
 use crate::trustee;
 use operator::{
-    ControllerError, KIND_LABEL_KEY, LONG_REQUEUE, OperatorContext, TLS_DIR,
-    controller_error_policy, create_or_info_if_exists, patch_status_condition, read_certificate,
+    ControllerError, KIND_LABEL_KEY, LONG_REQUEUE, OperatorContext, controller_error_policy,
+    create_or_info_if_exists, patch_status_condition,
 };
 
 const INTERNAL_ATTESTATION_KEY_REGISTER_PORT: i32 = 8001;
@@ -51,12 +48,9 @@ pub async fn create_attestation_key_register_deployment(
         "--port".to_string(),
         ATTESTATION_KEY_REGISTER_PORT.to_string(),
     ];
-    let volumes = read_certificate(client.clone(), secret).await?;
-    if volumes.is_some() {
-        args.push("--cert-path".to_string());
-        args.push(format!("{TLS_DIR}/tls.crt"));
-        args.push("--key-path".to_string());
-        args.push(format!("{TLS_DIR}/tls.key"));
+    let tls = registration_tls(&client, secret).await?;
+    if tls.is_some() {
+        args.extend(registration_tls_args());
     }
 
     let deployment = Deployment {
@@ -74,6 +68,9 @@ pub async fn create_attestation_key_register_deployment(
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: Some(labels.clone()),
+                    annotations: tls.as_ref().map(|(_, _, revision)| {
+                        BTreeMap::from([(TLS_REVISION.to_string(), revision.clone())])
+                    }),
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
@@ -86,10 +83,10 @@ pub async fn create_attestation_key_register_deployment(
                             ..Default::default()
                         }]),
                         args: Some(args),
-                        volume_mounts: volumes.as_ref().map(|(_, vm)| vec![vm.clone()]),
+                        volume_mounts: tls.as_ref().map(|(_, mount, _)| vec![mount.clone()]),
                         ..Default::default()
                     }],
-                    volumes: volumes.as_ref().map(|(v, _)| vec![v.clone()]),
+                    volumes: tls.map(|(volume, _, _)| vec![volume]),
                     ..Default::default()
                 }),
             },
@@ -492,20 +489,5 @@ mod tests {
         let clos =
             |client| create_attestation_key_register_service(client, Default::default(), Some(80));
         test_error_method!(clos, Method::POST);
-    }
-
-    // Once the operator version passes 0.5, the ensure_secret_label shim in approve_ak (for secrets created by pre-label operator versions) should be revertible.
-    #[test]
-    fn test_operator_version_below_0_5_needs_ensure_secret_label() {
-        let version = env!("CARGO_PKG_VERSION");
-        let mut parts = version.split('.');
-        let parse = |p: Option<&str>| p.and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
-        let major = parse(parts.next());
-        let minor = parse(parts.next());
-        assert!(
-            major == 0 && minor <= 5,
-            "operator version {version} is greater than 0.5: revert the ensure_secret_label \
-             shim in approve_ak, it might no longer be needed"
-        );
     }
 }

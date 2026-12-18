@@ -15,7 +15,9 @@ openshift = []
 
 [dependencies]
 anyhow.workspace = true
+blockdev.workspace = true
 compute-pcrs-lib.workspace = true
+env_logger.workspace = true
 hex.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
@@ -23,6 +25,7 @@ log.workspace = true
 openssl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror = "2.0.18"
 tokio.workspace = true
 
 [dev-dependencies]

@@ -35,7 +35,9 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_
 jsonwebtoken-openssl = "3.0.0"
 
 [features]
+default = ["tpm-attestation"]
 openshift = ["trusted-cluster-operator-lib/openshift"]
+tpm-attestation = []
 
 [dev-dependencies]
 http.workspace = true

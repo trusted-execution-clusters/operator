@@ -10,7 +10,6 @@ path = [
   "PROJECT",
   "operator/src/kbs-config.toml",
   "operator/src/resource.rego",
-  "operator/src/tpm.rego",
   "docs/pics/*",
   "docs/design/*",
   "docs/dev/*",

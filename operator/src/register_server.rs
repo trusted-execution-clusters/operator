@@ -45,7 +45,7 @@ pub async fn create_register_server_deployment(
     let labels = BTreeMap::from([("app".to_string(), REGISTER_SERVER_APP_LABEL.to_string())]);
 
     let mut args = vec!["--port".to_string(), REGISTER_SERVER_PORT.to_string()];
-    let volumes = read_certificate(client.clone(), secret).await?;
+    let volumes = read_certificate(client.clone(), secret, TLS_DIR, None).await?;
     if volumes.is_some() {
         args.push("--cert-path".to_string());
         args.push(format!("{TLS_DIR}/tls.crt"));

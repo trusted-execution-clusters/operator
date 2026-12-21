@@ -64,7 +64,7 @@ type TrustedExecutionClusterSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"
 	AttestationKeyRegisterSecret *string `json:"attestationKeyRegisterSecret"`
 
-	// Secret with tls.{crt,key} for register-server
+	// Secret with tls.{crt,key} and ca.crt for register-server
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"
 	RegisterServerSecret *string `json:"registerServerSecret"`

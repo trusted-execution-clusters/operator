@@ -4,7 +4,11 @@ trusted-cluster-operator's components can be secured with TLS certificates.
 For production environments, this is strongly recommended.
 
 When TLS authentication is enabled, the operator assumes secrets shaped like the ones issued by [cert-manager](https://cert-manager.io/), i.e. containing a `tls.key`, `tls.crt`, and `ca.crt`.
-The latter are only required in the Trustee and AK registration secrets, where register-server uses them to provide certificates for these endpoints.
+The registration server uses the CA certificates in the Trustee and AK registration Secrets to configure Clevis.
+When `spec.registerServerSecret` is set, KBS mounts its `ca.crt` read-only at `/etc/ssl/certs/register-server-ca.pem`.
+The KBS proxy's rustls client reads this directory along with the image's other default trust sources. Recreate the KBS pod after replacing the registration CA so the single-file mount picks up the new certificate.
+The KBS image must include the `proxy-plugin` feature for the configured `registration` upstream.
+The operator sets its HTTPS endpoint to `register-server.<operator-namespace>.svc.cluster.local` on `spec.registerServerPort` (default 8000). Include this DNS name in the registration server certificate.
 
 Updating certificates is **not** yet supported.
 

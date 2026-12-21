@@ -51,7 +51,7 @@ pub async fn create_attestation_key_register_deployment(
         "--port".to_string(),
         ATTESTATION_KEY_REGISTER_PORT.to_string(),
     ];
-    let volumes = read_certificate(client.clone(), secret).await?;
+    let volumes = read_certificate(client.clone(), secret, TLS_DIR, None).await?;
     if volumes.is_some() {
         args.push("--cert-path".to_string());
         args.push(format!("{TLS_DIR}/tls.crt"));

@@ -11,7 +11,9 @@
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{ConfigMap, Secret, SecretVolumeSource, Volume, VolumeMount};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, KeyToPath, Secret, SecretVolumeSource, Volume, VolumeMount,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
 use kube::runtime::events::{Recorder, Reporter};
@@ -125,10 +127,13 @@ pub const KIND_LABEL_KEY: &str = "kind";
 pub const TLS_DIR: &str = "/etc/tls";
 
 /// Reads a TLS certificate secret and returns the Volume and VolumeMount for it.
+/// Mounts the whole Secret at `mount_path` or just `key` as a single file there.
 /// Returns None if the secret name is not provided or the secret does not exist.
 pub async fn read_certificate(
     client: Client,
     secret_name: &Option<String>,
+    mount_path: &str,
+    key: Option<&str>,
 ) -> Result<Option<(Volume, VolumeMount)>> {
     let secrets: Api<Secret> = Api::default_namespaced(client.clone());
     if secret_name.is_none() {
@@ -146,13 +151,22 @@ pub async fn read_certificate(
         name: secret_name.clone(),
         secret: Some(SecretVolumeSource {
             secret_name: Some(secret_name.clone()),
+            items: key.map(|key| {
+                vec![KeyToPath {
+                    key: key.into(),
+                    path: key.into(),
+                    ..Default::default()
+                }]
+            }),
             ..Default::default()
         }),
         ..Default::default()
     };
     let volume_mount = VolumeMount {
         name: secret_name.clone(),
-        mount_path: TLS_DIR.to_string(),
+        mount_path: mount_path.into(),
+        read_only: Some(true),
+        sub_path: key.map(str::to_owned),
         ..Default::default()
     };
     Ok(Some((volume, volume_mount)))

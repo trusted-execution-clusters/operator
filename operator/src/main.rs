@@ -8,21 +8,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use env_logger::Env;
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector;
 use kube::runtime::watcher;
 use kube::{Api, Client};
 use log::{info, warn};
 
-use operator::OperatorContext;
-use operator::{generate_owner_reference, spawn_reflector, sync_cache, upsert_condition};
-use trusted_cluster_operator_lib::*;
-use trusted_cluster_operator_lib::{conditions::*, endpoints::*, images::*};
+use operator::*;
+use trusted_cluster_operator_lib::{conditions::*, endpoints::*, images::*, *};
 
 mod attestation_key_register;
 mod conditions;
@@ -34,7 +31,6 @@ mod register_server;
 mod test_utils;
 mod trustee;
 use crate::conditions::*;
-use operator::*;
 
 fn deployment_ready_timeout() -> Duration {
     let secs = std::env::var("DEPLOYMENT_READY_TIMEOUT_SECS")
@@ -550,6 +546,27 @@ async fn install_trustee_configuration(
     let owner_reference = generate_owner_reference(cluster)?;
 
     let trustee_secret = &cluster.spec.trustee_secret;
+    install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
+
+    let trustee_image = get_env(RELATED_IMAGE_TRUSTEE)?;
+    trustee::generate_kbs_deployment(client, owner_reference, &trustee_image, trustee_secret)
+        .await
+        .context("Failed to create the KBS deployment")?;
+    info!("Generated the KBS deployment");
+
+    Ok(())
+}
+
+/// Prepares the KBS configuration, auth Secret, and Service for an install or upgrade.
+/// Uses the client's default namespace, the cluster's KBS port, the supplied owner
+/// reference to create resources. Returns success once all three
+/// resources are ready for the Deployment to reference.
+async fn install_trustee_resources(
+    client: Client,
+    cluster: &TrustedExecutionCluster,
+    owner_reference: &OwnerReference,
+) -> Result<()> {
+    let trustee_secret = &cluster.spec.trustee_secret;
     trustee::generate_trustee_data(client.clone(), owner_reference.clone(), trustee_secret)
         .await
         .context("Failed to create the KBS configuration configmap")?;
@@ -564,12 +581,6 @@ async fn install_trustee_configuration(
         .await
         .context("Failed to create the KBS service")?;
     info!("Generated the KBS service");
-
-    let trustee_image = get_env(RELATED_IMAGE_TRUSTEE)?;
-    trustee::generate_kbs_deployment(client, owner_reference, &trustee_image, trustee_secret)
-        .await
-        .context("Failed to create the KBS deployment")?;
-    info!("Generated the KBS deployment");
 
     Ok(())
 }
@@ -628,7 +639,7 @@ async fn install_attestation_key_register(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
+    env_logger_init();
     let _ = jsonwebtoken_openssl::install_default();
     let mut config = kube::Config::infer().await?;
     config.read_timeout = Some(KUBE_READ_TIMEOUT);
@@ -741,34 +752,23 @@ mod tests {
     use kube::client::Body;
 
     use super::*;
-    use crate::test_utils::{store_with, with_related_images};
+    use crate::test_utils::{dummy_deployment, store_with, with_related_images};
     use trusted_cluster_operator_test_utils::mock_client::*;
 
-    fn make_deployment(name: &str, image_tag: &str) -> Deployment {
-        use k8s_openapi::api::apps::v1::DeploymentSpec;
-        use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
-
-        Deployment {
-            metadata: kube::api::ObjectMeta {
-                name: Some(name.to_string()),
-                ..Default::default()
-            },
-            spec: Some(DeploymentSpec {
-                template: PodTemplateSpec {
-                    spec: Some(PodSpec {
-                        containers: vec![Container {
-                            name: name.to_string(),
-                            image: Some(format!("registry.example.com/{name}:{image_tag}")),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
+    // Compatibility paths that can be removed after 0.5.
+    // - Backfill labels on legacy AttestationKey Secrets in
+    //   `attestation_key_register::ensure_secret_label`.
+    #[test]
+    fn test_operator_version_below_0_5() {
+        let version = env!("CARGO_PKG_VERSION");
+        let mut parts = version.split('.');
+        let parse = |p: Option<&str>| p.and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+        let major = parse(parts.next());
+        let minor = parse(parts.next());
+        assert!(
+            major == 0 && minor <= 5,
+            "operator version {version} is greater than 0.5, review comments above this test to remove compatibility paths"
+        );
     }
 
     fn op_ctx_with_two_tecs(client: Client) -> OperatorContext {
@@ -1147,7 +1147,7 @@ mod tests {
             (1, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // converge_trustee: get_opt Deployment -- found with old image
             (2, &Method::GET) => {
-                let depl = make_deployment(TRUSTEE_DEPLOYMENT, "0.1.0");
+                let depl = dummy_deployment(TRUSTEE_DEPLOYMENT);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
             // generate_trustee_data: ConfigMap already exists

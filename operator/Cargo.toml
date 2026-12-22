@@ -15,8 +15,7 @@ chrono.workspace = true
 clevis-pin-trustee-lib.workspace = true
 trusted-cluster-operator-lib = { path = "../lib" }
 compute-pcrs-lib.workspace = true
-env_logger.workspace = true
-futures-util = "0.3.32"
+futures-util.workspace = true
 hex.workspace = true
 jsonptr = "0.8.1"
 k8s-openapi.workspace = true
@@ -27,7 +26,6 @@ oci-spec = "0.10.0"
 openssl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror = "2.0.18"
 tokio.workspace = true
 toml = "1.1.2"
 kbs-client = {git = "https://github.com/confidential-containers/trustee.git", rev = "e65897a9ad4eb3ac69fa2ec75ed831200eb2acd7", default-features = false, features = ["native-tls"] }

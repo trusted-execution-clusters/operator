@@ -8,14 +8,11 @@ use constants::APPROVED_IMAGE_NAME;
 use fs_extra::dir;
 use glob::glob;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{
-    LoadBalancerStatus, Namespace, Pod, Secret, Service, ServicePort, ServiceSpec, ServiceStatus,
-};
+use k8s_openapi::api::core::v1::{Namespace, Pod, Secret, Service};
 use k8s_openapi::api::events::v1::Event;
-use kube::api::{DeleteParams, ListParams, ObjectMeta, Patch, PatchParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
 use kube::runtime::wait::{await_condition, conditions::is_created};
 use kube::{Api, Client};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +21,6 @@ use std::{collections::BTreeMap, env, sync::Once, time::Duration};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use trusted_cluster_operator_lib::{certificates::*, issuers::*};
 use trusted_cluster_operator_lib::{conditions::*, endpoints::*, images::*, *};
 pub use trusted_cluster_operator_lib::{
     deployment_rollout_complete, wait_for_deployment_rollout, wait_for_resource_deleted,
@@ -33,7 +29,11 @@ pub use trusted_cluster_operator_lib::{
 pub mod timer;
 pub use timer::Poller;
 pub mod constants;
+pub mod k8s_platform;
 pub mod mock_client;
+use k8s_platform::*;
+pub mod tls;
+use tls::*;
 
 #[cfg(feature = "virtualization")]
 pub mod virt;
@@ -41,7 +41,6 @@ pub mod virt;
 use compute_pcrs_lib::Pcr;
 
 const TEST_TIMEOUT_MULTIPLIER_ENV: &str = "TEST_TIMEOUT_MULTIPLIER";
-const EXPOSE_MAX_ATTEMPTS: u32 = 3;
 
 pub const OPERATOR_IMAGE_ENV: &str = "OPERATOR_IMAGE";
 pub const TRUSTEE_IMAGE_ENV: &str = "TRUSTEE_IMAGE";
@@ -49,22 +48,9 @@ pub const TAG_ENV: &str = "TAG";
 
 const UPSTREAM_DIR_ENV: &str = "UPSTREAM_DIR";
 const PLATFORM_ENV: &str = "PLATFORM";
-const CLUSTER_URL_ENV: &str = "CLUSTER_URL";
-const SET_CLUSTER_ERR: &str = "Set $CLUSTER_URL when $PLATFORM is none of: kind, openshift";
 const YELLOW: &str = "\x1b[33m";
 const ANSI_RESET: &str = "\x1b[0m";
 
-const KIND_TRUSTEE_PORT: i32 = 31000;
-const KIND_REGISTER_SERVER_PORT: i32 = 31001;
-const KIND_ATTESTATION_KEY_REGISTER_PORT: i32 = 31002;
-
-const ROOT_SECRET: &str = "root-secret";
-const REG_SECRET: &str = "reg-srv-secret";
-const TRUSTEE_SECRET: &str = "trustee-secret";
-const ATT_REG_SECRET: &str = "att-reg-secret";
-const REG_CERT: &str = "reg-srv-cert";
-const TRUSTEE_CERT: &str = "trustee-cert";
-const ATT_REG_CERT: &str = "att-reg-cert";
 pub const OPERATOR_DEPLOYMENT: &str = "trusted-cluster-operator";
 
 // Registry path component names, distinct from the Kubernetes resource names in `endpoints`
@@ -212,294 +198,6 @@ fn kubectl() -> Command {
         "openshift" => Command::new("oc"),
         _ => Command::new("kubectl"),
     }
-}
-
-#[async_trait::async_trait]
-#[auto_impl::auto_impl(Box)]
-trait K8sPlatform: Send + Sync {
-    fn add_scc(&self, kustomization: &mut serde_yaml::Value);
-    async fn expose(
-        &self,
-        service: &str,
-        deployment: &str,
-        cert_name: &str,
-        test_name: &str,
-    ) -> Result<()>;
-    async fn get_cluster_url(&self, service: &str, port: Option<i32>) -> Result<String>;
-}
-
-struct Kind {
-    public: bool,
-    client: Client,
-    namespace: String,
-}
-struct OpenShift {
-    client: Client,
-    namespace: String,
-}
-struct OtherK8s {}
-
-fn get_k8s_platform(client: &Client, namespace: &str) -> Box<dyn K8sPlatform> {
-    let client = client.clone();
-    let namespace = namespace.to_string();
-    match env::var(PLATFORM_ENV).as_deref().unwrap_or("kind") {
-        "kind" => Box::new(Kind {
-            public: false,
-            client,
-            namespace,
-        }),
-        "kind_public" => Box::new(Kind {
-            public: true,
-            client,
-            namespace,
-        }),
-        "openshift" => Box::new(OpenShift { client, namespace }),
-        _ => Box::new(OtherK8s {}),
-    }
-}
-
-#[async_trait::async_trait]
-impl K8sPlatform for Kind {
-    fn add_scc(&self, _: &mut serde_yaml::Value) {}
-    async fn expose(&self, service: &str, _: &str, _: &str, _: &str) -> Result<()> {
-        if !self.public {
-            return Ok(());
-        }
-        let (app_label, port, node_port) = match service {
-            TRUSTEE_SERVICE => Ok((TRUSTEE_APP_LABEL, TRUSTEE_PORT, KIND_TRUSTEE_PORT)),
-            REGISTER_SERVER_SERVICE => Ok((
-                REGISTER_SERVER_APP_LABEL,
-                REGISTER_SERVER_PORT,
-                KIND_REGISTER_SERVER_PORT,
-            )),
-            ATTESTATION_KEY_REGISTER_SERVICE => Ok((
-                ATTESTATION_KEY_REGISTER_APP_LABEL,
-                ATTESTATION_KEY_REGISTER_PORT,
-                KIND_ATTESTATION_KEY_REGISTER_PORT,
-            )),
-            s => Err(anyhow!("unknown service: {s}")),
-        }?;
-        let service_port = ServicePort {
-            name: Some("http".to_string()),
-            node_port: Some(node_port),
-            port,
-            ..Default::default()
-        };
-        let services: Api<Service> = Api::namespaced(self.client.clone(), &self.namespace);
-        let service = Service {
-            metadata: ObjectMeta {
-                name: Some(format!("{service}-forward")),
-                ..Default::default()
-            },
-            spec: Some(ServiceSpec {
-                type_: Some("NodePort".to_string()),
-                ports: Some(vec![service_port]),
-                selector: Some(BTreeMap::from([("app".to_string(), app_label.to_string())])),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        services.create(&Default::default(), &service).await?;
-        Ok(())
-    }
-
-    async fn get_cluster_url(&self, service: &str, port: Option<i32>) -> Result<String> {
-        let url = format!("{service}.{}.svc.cluster.local", self.namespace);
-        Ok(match port {
-            Some(port) => format!("{url}:{port}"),
-            None => url,
-        })
-    }
-}
-
-enum OpenShiftHost {
-    Ip(String),
-    Hostname(String),
-    None,
-}
-
-impl OpenShift {
-    async fn get_url(&self, service: &str) -> OpenShiftHost {
-        let services: Api<Service> = Api::namespaced(self.client.clone(), &self.namespace);
-        let Ok(svc) = services.get(service).await else {
-            return OpenShiftHost::None;
-        };
-        let ingress = &svc.status.unwrap().load_balancer.unwrap().ingress.unwrap()[0];
-        match (&ingress.hostname, &ingress.ip) {
-            (Some(hostname), _) => OpenShiftHost::Hostname(hostname.clone()),
-            (_, Some(ip)) => OpenShiftHost::Ip(ip.clone()),
-            (None, None) => OpenShiftHost::None,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl K8sPlatform for OpenShift {
-    fn add_scc(&self, kustomization: &mut serde_yaml::Value) {
-        let err = "unexpected kustomization";
-        let resources = kustomization.get_mut("resources").expect(err);
-        let resource_seq = resources.as_sequence_mut().expect(err);
-        resource_seq.push(serde_yaml::Value::String("scc.yaml".to_string()))
-    }
-
-    async fn expose(
-        &self,
-        service: &str,
-        deployment: &str,
-        cert_name: &str,
-        _: &str,
-    ) -> Result<()> {
-        let services: Api<Service> = Api::namespaced(self.client.clone(), &self.namespace);
-        let pp = Default::default();
-        let duration = scaled_duration(120);
-        let lb = json!({ "spec": { "type": "LoadBalancer" } });
-        let clusterip = Patch::Merge(json!({ "spec": { "type": "ClusterIP" } }));
-
-        let mut url = OpenShiftHost::None;
-        let mut last_err: Option<anyhow::Error> = None;
-        for attempt in 1..=EXPOSE_MAX_ATTEMPTS {
-            services.patch(service, &pp, &Patch::Merge(&lb)).await?;
-
-            let has_ingress = |svc: Option<&Service>| {
-                let chk_lb = |bal: &LoadBalancerStatus| bal.ingress.is_some();
-                let chk_st = |st: &ServiceStatus| st.load_balancer.as_ref().map(chk_lb);
-                let chk_svc = |svc: &Service| svc.status.as_ref().and_then(chk_st);
-                svc.and_then(chk_svc).unwrap_or(false)
-            };
-            let ctx = format!(
-                "waiting for ingress on {service} (attempt {attempt}/{EXPOSE_MAX_ATTEMPTS})"
-            );
-            let ingress_ready = await_condition(services.clone(), service, has_ingress);
-            match timeout(duration, ingress_ready).await {
-                Err(_) => {
-                    last_err = Some(anyhow!(ctx));
-                    services.patch(service, &pp, &clusterip).await?;
-                    continue;
-                }
-                Ok(Err(e)) => {
-                    last_err = Some(anyhow::Error::from(e).context(ctx));
-                    services.patch(service, &pp, &clusterip).await?;
-                    continue;
-                }
-                Ok(Ok(_)) => {}
-            }
-
-            url = self.get_url(service).await;
-            if let OpenShiftHost::Hostname(ref name) = url {
-                let target = format!("{name}:0");
-                let msg =
-                    format!("{name} not DNS-resolvable (attempt {attempt}/{EXPOSE_MAX_ATTEMPTS})");
-                let chk = || async { tokio::net::lookup_host(&target).await.map(|_| ()) };
-                let poller = Poller::new().with_timeout(duration);
-                if let Err(e) = poller.with_error_message(msg).poll_async(chk).await {
-                    last_err = Some(e);
-                    services.patch(service, &pp, &clusterip).await?;
-                    continue;
-                }
-            }
-
-            last_err = None;
-            break;
-        }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
-
-        let certs: Api<Certificate> = Api::namespaced(self.client.clone(), &self.namespace);
-        let cert = certs.get(cert_name).await?;
-        let old_revision = cert.status.and_then(|st| st.revision).unwrap_or(0);
-        let cert_patch = match url {
-            OpenShiftHost::Ip(ip) => json!({
-                "spec": {
-                    "ipAddresses": [ip],
-                    "dnsNames": [],
-                }
-            }),
-            OpenShiftHost::Hostname(name) => json!({
-                "spec": {
-                    "dnsNames": [name],
-                    "ipAddresses": []
-                }
-            }),
-            OpenShiftHost::None => {
-                return Err(anyhow!("expected service {service}"));
-            }
-        };
-        let cert_merge = Patch::Merge(cert_patch);
-        certs.patch(cert_name, &pp, &cert_merge).await?;
-
-        let cert_reissued = |cert: Option<&Certificate>| {
-            let chk = |st: &CertificateStatus| st.revision.map(|r| r > old_revision);
-            cert.and_then(|c| c.status.as_ref().and_then(chk))
-                .unwrap_or(false)
-        };
-        let cert_done = await_condition(certs, cert_name, cert_reissued);
-        let ctx = format!("waiting for cert {cert_name} to have a rev newer than {old_revision}");
-        timeout(duration, cert_done).await.context(ctx)??;
-
-        let deployments: Api<Deployment> = Api::namespaced(self.client.clone(), &self.namespace);
-        deployments.restart(deployment).await?;
-
-        Ok(())
-    }
-
-    async fn get_cluster_url(&self, service: &str, port: Option<i32>) -> Result<String> {
-        let append_port = |e| match port {
-            Some(p) => format!("{e}:{p}"),
-            None => e,
-        };
-        Ok(match self.get_url(service).await {
-            OpenShiftHost::Ip(ip) => append_port(ip),
-            OpenShiftHost::Hostname(name) => append_port(name),
-            // Service did not exist yet, put empty name in cert and patch upon expose
-            OpenShiftHost::None => String::new(),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl K8sPlatform for OtherK8s {
-    fn add_scc(&self, _: &mut serde_yaml::Value) {}
-
-    async fn expose(&self, _: &str, _: &str, _: &str, test_name: &str) -> Result<()> {
-        let warn = "You appear to be on an environment that is not Kind or OpenShift. \
-                    Ensure operator services are reachable";
-        test_warn!(test_name, "{warn}");
-        Ok(())
-    }
-
-    async fn get_cluster_url(&self, _: &str, _: Option<i32>) -> Result<String> {
-        Err(anyhow!(SET_CLUSTER_ERR))
-    }
-}
-
-pub async fn get_cluster_url(
-    client: &Client,
-    namespace: &str,
-    service: &str,
-    port: Option<i32>,
-) -> Result<String> {
-    if let Ok(url) = env::var(CLUSTER_URL_ENV) {
-        let full_url = format!("{service}.{namespace}.{url}");
-        return Ok(match port {
-            Some(port) => format!("{full_url}:{port}"),
-            None => full_url,
-        });
-    }
-    get_k8s_platform(client, namespace)
-        .get_cluster_url(service, port)
-        .await
-}
-
-pub async fn get_encoded_root_pem(client: Client, namespace: &str) -> Result<String> {
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    let root_secret = secrets.get(ROOT_SECRET).await?;
-    let ctx = format!("Root secret {ROOT_SECRET} had no ca.crt");
-    let root_secret_data = root_secret.data.context(ctx.clone())?;
-    let ca_pem_bytes = root_secret_data.get("ca.crt").context(ctx)?;
-    let root_pem = String::from_utf8(ca_pem_bytes.0.clone())?;
-    let encoded = utf8_percent_encode(&root_pem, NON_ALPHANUMERIC);
-    Ok(format!("data:,{encoded}"))
 }
 
 static INIT: Once = Once::new();
@@ -807,104 +505,6 @@ impl TestContext {
         Ok(())
     }
 
-    async fn create_certificate(
-        &self,
-        service_name: &str,
-        cert_name: &str,
-        secret_name: &str,
-        issuer_name: &str,
-    ) -> Result<()> {
-        let ns = &self.test_namespace;
-        let domain = get_cluster_url(&self.client, ns, service_name, None).await?;
-        let certs: Api<Certificate> = Api::namespaced(self.client.clone(), ns);
-        let cert = Certificate {
-            metadata: ObjectMeta {
-                name: Some(cert_name.to_string()),
-                ..Default::default()
-            },
-            spec: CertificateSpec {
-                secret_name: secret_name.to_string(),
-                issuer_ref: CertificateIssuerRef {
-                    name: issuer_name.to_string(),
-                    ..Default::default()
-                },
-                dns_names: Some(vec![domain]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        certs.create(&Default::default(), &cert).await?;
-        Ok(())
-    }
-
-    async fn set_certificates(&self) -> anyhow::Result<()> {
-        let ns = &self.test_namespace;
-        let root_issuer_name = "root-issuer";
-        let root_issuer = Issuer {
-            metadata: ObjectMeta {
-                name: Some(root_issuer_name.to_string()),
-                ..Default::default()
-            },
-            spec: IssuerSpec {
-                self_signed: Some(Default::default()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let issuers: Api<Issuer> = Api::namespaced(self.client.clone(), ns);
-        issuers.create(&Default::default(), &root_issuer).await?;
-        let root_cert = Certificate {
-            metadata: ObjectMeta {
-                name: Some("root-cert".to_string()),
-                ..Default::default()
-            },
-            spec: CertificateSpec {
-                secret_name: ROOT_SECRET.to_string(),
-                is_ca: Some(true),
-                issuer_ref: CertificateIssuerRef {
-                    name: root_issuer_name.to_string(),
-                    ..Default::default()
-                },
-                common_name: Some("selfsigned-ca".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let certs: Api<Certificate> = Api::namespaced(self.client.clone(), ns);
-        certs.create(&Default::default(), &root_cert).await?;
-        let issuer_name = "issuer";
-        let issuer = Issuer {
-            metadata: ObjectMeta {
-                name: Some(issuer_name.to_string()),
-                ..Default::default()
-            },
-            spec: IssuerSpec {
-                ca: Some(IssuerCa {
-                    secret_name: ROOT_SECRET.to_string(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        issuers.create(&Default::default(), &issuer).await?;
-
-        let svc = REGISTER_SERVER_SERVICE;
-        self.create_certificate(svc, REG_CERT, REG_SECRET, issuer_name)
-            .await?;
-        self.create_certificate(TRUSTEE_SERVICE, TRUSTEE_CERT, TRUSTEE_SECRET, issuer_name)
-            .await?;
-        let svc = ATTESTATION_KEY_REGISTER_SERVICE;
-        self.create_certificate(svc, ATT_REG_CERT, ATT_REG_SECRET, issuer_name)
-            .await?;
-
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.test_namespace);
-        for secret in [REG_SECRET, TRUSTEE_SECRET, ATT_REG_SECRET] {
-            wait_for_resource_created(&secrets, secret, scaled_timeout(60)).await?;
-        }
-        Ok(())
-    }
-
     async fn generate_manifests(
         &self,
         workspace_root: &PathBuf,
@@ -1016,7 +616,7 @@ impl TestContext {
             .await?;
         self.info("Manifests generated successfully");
 
-        self.set_certificates().await?;
+        set_certificates(&self.client, &self.test_namespace).await?;
         let tec = "trustedexecutionclusters.trusted-execution-clusters.io";
         let args = ["get", "crd", tec];
         let crd_check_output = kubectl().args(args).output().await?;

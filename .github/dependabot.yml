@@ -36,8 +36,9 @@ updates:
         versions: [">=0.25"]
       - dependency-name: "sigs.k8s.io/controller-tools"
         versions: [">=0.22"]
+      # Stay on Go 1.26-compatible deps until bumping OpenShift CI profile
       - dependency-name: "github.com/cert-manager/cert-manager"
-        versions: [">=1.22"]
+        versions: [">=1.21.4"]
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:

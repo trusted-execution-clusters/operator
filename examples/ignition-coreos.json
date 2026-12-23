@@ -3,11 +3,11 @@
     "config": {
       "merge": [
         {
-          "source": "http://register-server.trusted-execution-clusters.svc.cluster.local:8000/ignition-clevis-pin-trustee"
+          "source": "trustee://kbs-service.trusted-execution-clusters.svc.cluster.local:8080/proxy/registration/ignition-clevis-pin-trustee"
         }
       ]
     },
-    "version": "3.6.0"
+    "version": "3.7.0-experimental"
   },
   "passwd": {
     "users": [

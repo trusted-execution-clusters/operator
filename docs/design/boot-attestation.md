@@ -2,9 +2,9 @@
 
 ## Overview
 
-This document describes the booting flow for trusted execution clusters with the attestation flow.
-
-During firstboot the root disk will be encrypted by the key released after attestation, while on second boot the root disk will be decrypted upon a successful attestation.
+On first boot, the node registers through the Trustee proxy and configures
+encrypted root storage. On subsequent boots, Clevis uses the configuration in
+the LUKS header to request the root key after attestation.
 
 ## Clevis and Clevis Pins
 
@@ -12,24 +12,24 @@ During firstboot the root disk will be encrypted by the key released after attes
 
 ### Custom Clevis Pin for Trustee
 
-The clevis pin for Trustee integrates confidential computing attestation with disk encryption.
-Example of the pin configuration:
+The registration server includes the node's UUID in the Trustee pin's key path.
+The example below assumes the node already trusts the KBS certificate.
+
 ```json
 {
   "servers": [
     {
-      "url": "http://localhost:8080",
+      "url": "https://kbs-service.trusted-execution-clusters.svc.cluster.local:8080",
       "cert": ""
     }
   ],
-  "path": "conf-cluster/12345/root",
-  "initdata": "{ uuid: \"12345\"}"
+  "path": "default/12345678-1234-4234-8234-123456789abc/root"
 }
 ```
 
-This pin:
-- **Triggers Attestation Process**: Automatically initiates the trustee attestation workflow for all the servers listed under `servers`. For fetching the secret resource, it requires to specify the path of the resource which correspond to the `path` from the config. The `initdata` contains the UUID of the node and is information embedded in the attestation reported required by the attestation and resource policy.
-- **Metadata Persistence**: Stores the configuration in the LUKS header for later retrieval for the decryption.
+Clevis stores the pin configuration in the LUKS header. The pin uses the configured
+Trustee Key Broker Service (KBS) and resource path to request the key after attestation.
+For a private CA, the registration server includes the PEM certificate in `cert`.
 
 ## Operator Coordination
 
@@ -44,23 +44,38 @@ The **Trusted Execution Cluster Operator** serves as the central coordinator for
 
 ## Firstboot Phase
 
-During firstboot, the node boots with an Ignition configuration that merges additional configuration from the registration service. The initial Ignition contains a merge directive:
+On first boot, Ignition fetches the node's registration configuration through the
+Trustee proxy. The initramfs must include an Ignition build that supports
+`trustee://` and a version of `trustee-attester` that supports `get-resource`.
+KBS must serve HTTPS and have
+the `registration` upstream configured with `encrypt_response = true`.
+
+The [example Ignition configuration](../../examples/ignition-coreos.json) uses
+the in-cluster KBS address. For a VM outside the cluster, replace the host and
+port with the KBS address reachable from the VM (`spec.publicTrusteeAddr`).
 
 ```json
 {
-    "ignition": {
-        "config": {
-            "merge": [
-                {
-                    "source": "http://<registration-service>/ignition"
-                }
-            ]
+  "ignition": {
+    "version": "3.7.0-experimental",
+    "config": {
+      "merge": [
+        {
+          "source": "trustee://kbs-service.trusted-execution-clusters.svc.cluster.local:8080/proxy/registration/ignition-clevis-pin-trustee"
         }
+      ]
     }
+  }
 }
 ```
 
-This merge source contacts the registration service, which provides an Ignition snippet containing the LUKS configuration with the Clevis Trustee pin:
+If the initramfs does not already trust the KBS certificate, include the KBS CA
+in `ignition.security.tls.certificateAuthorities` in this initial configuration.
+KBS uses the registration server's CA separately when it connects to the upstream
+over HTTPS.
+
+The registration server returns an Ignition configuration through KBS. The
+following excerpt shows the LUKS settings for the example node.
 
 ```json
 {
@@ -72,7 +87,7 @@ This merge source contacts the registration service, which provides an Ignition 
       {
         "clevis": {
           "custom": {
-            "config": "{\"servers\":[{\"url\":\"https://trustee1\",\"cert\":\"aaaa\"},{\"url\":\"https://trustee2\",\"cert\":\"bbbb\"}],\"path\":\"conf-cluster/12345/root\"}",
+            "config": "{\"servers\":[{\"url\":\"https://kbs-service.trusted-execution-clusters.svc.cluster.local:8080\",\"cert\":\"\"}],\"path\":\"default/12345678-1234-4234-8234-123456789abc/root\"}",
             "needsNetwork": true,
             "pin": "trustee"
           }
@@ -89,50 +104,28 @@ This merge source contacts the registration service, which provides an Ignition 
 
 ### Firstboot Process Flow
 
-1. **Initial Boot**: Node boots with base Ignition containing merge configuration
-1. **Registration Contact**: Ignition merge contacts the registration service at the specified URL
-1. **LUKS Configuration**: Registration service provides the Trustee pin configuration
-1. **Attestation**: Clevis pin triggers attestation with the Trustee server to retrieve the encryption key
-1. **Volume Setup**: Root filesystem is encrypted
-
+1. Ignition invokes `trustee-attester get-resource` to attest and fetch the merge configuration.
+1. KBS checks the resource policy and forwards the authorized GET to the registration server.
+1. The registration server creates a `Machine` and returns the node's configuration through KBS.
+1. The attester decrypts the response and Ignition merges it into the initial configuration.
+1. Clevis requests the root key separately from KBS during LUKS setup.
+1. On Azure, `bind.service` obtains a fresh attestation token and sends the UUID and provider ID to `PUT /kbs/v0/proxy/registration/bind`. The registration server updates the `Machine`.
 
 ## Node Registration
 
-When the Ignition merge directive contacts the registration service to fetch the pin configuration, the operator performs several critical registration tasks to prepare the node for attestation.
+The registration server generates a UUID and creates `machine-<UUID>` with that
+UUID in `spec.id`. The operator watches for new `Machine` objects, creates a
+Kubernetes Secret named after the UUID, and publishes the key to KBS at
+`default/<UUID>/root`. The Clevis pin uses this same path.
 
-### Registration Process Flow
+### Registration and key access
 
-1. **UUID Generation**: Operator generates a unique UUID for the node
-1. **Ignition Request**: Generate and returns Ignition with the pin configuration and the UUID
-1. **Machine Object Creation**: Operator creates a Kubernetes Machine object containing the UUID
-
-### Automatic Provisioning Upon Machine Detection
-
-The Trusted Execution Cluster operators watches for Machine objects and when it detects a new Machine object:
-
-1. **UUID Extraction**: Extracts the UUID from the Machine object
-1. **LUKS Key Generation**: Generates a LUKS encryption key for the node
-1. **Secret Creation**: Creates a Kubernetes Secret containing the LUKS key
-1. **Trustee Registration**: Registers the LUKS key with Trustee using the UUID as the secret path
-1. **Policy Updates**: Updates both attestation and resource policies to allow the authenticated node access to its secrets
-
-### Attestation Policy Example
-
-PCR 8 contains the digest of the initdata and in our case, the UUID. The attestation policy validates PCR8 against expected values using the node's UUID as index:
-
-```
-pcr8 = expected_pcrs8[UUID]
-pcr8 == input.tpm.pcrs[8]
-```
-
-### Resource Policy Example
-
-The resource policy ensures nodes can only access their own secrets by validating the UUID in the resource path matches the node's initdata:
-
-```
-uuid := split(input.resource_path, "/")[1]
-input.initdata.uuid = uuid
-```
+The [resource policy](../../operator/src/resource.rego) allows a native TPM node
+to fetch its registration configuration before it can enroll its attestation key.
+This exception applies only to `GET /kbs/v0/proxy/registration/ignition-clevis-pin-trustee`
+with no query parameters. Root key retrieval and the Azure bind request require
+an `affirming` CPU appraisal. See the [attestation policy](../../operator/src/tpm.rego)
+for the measurements Trustee checks.
 
 ![](../pics/boot.png)
 

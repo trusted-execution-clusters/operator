@@ -131,7 +131,12 @@ Further customization of the project can be controlled with the following env va
 
 There is also an example available at in the [examples](https://github.com/trusted-execution-clusters/operator/tree/main/examples) directory.
 
-A VM can be created by:  
+The example requires a proxy-enabled KBS with TLS, an Ignition build supporting
+`trustee://`, and `trustee-attester get-resource` in the initramfs. For a private
+CA, include the KBS CA in `ignition.security.tls.certificateAuthorities`.
+Azure guests also need `trustee-attester attest` on the installed system for provider ID binding.
+
+Create the VM with the following commands.
 ```console
 examples/create-ignition-secret.sh examples/ignition-coreos.json coreos-ignition-secret
 kubectl apply -f examples/vm-coreos-ign.yaml 

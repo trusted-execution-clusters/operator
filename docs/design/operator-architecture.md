@@ -31,7 +31,8 @@ The operator deploys a registration server in the cluster that serves as the ent
 2. **UUID Generation**: Generates unique identifiers for each registering machine
 3. **Machine Object Creation**: Creates Machine custom resources in Kubernetes for each registered node
 
-The registration flow is initiated when a node boots with an initial Ignition configuration containing a merge directive pointing to the registration service endpoint (e.g., `http://register-server:8000/ignition-clevis-pin-trustee`).
+On first boot, Ignition fetches `trustee://<publicTrusteeAddr>/proxy/registration/ignition-clevis-pin-trustee`. KBS authorizes the request and forwards it to the registration server.
+On Azure, `bind.service` obtains a fresh attestation token and sends the UUID and provider ID to `PUT /kbs/v0/proxy/registration/bind` on KBS. The registration server updates the corresponding Machine.
 
 A machine can be also manually registered by the admin, but then the Ignition produced by the operator, needs to be configured manually in the upcoming machine.
 

@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
-use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
 use kube::runtime::controller::{Action, Controller};
-use kube::runtime::reflector;
+use kube::runtime::reflector::{self, ObjectRef, Store};
 use kube::runtime::watcher;
-use kube::{Api, Client};
+use kube::{Api, Client, ResourceExt};
 use log::{info, warn};
 
 use operator::*;
@@ -23,12 +23,14 @@ use trusted_cluster_operator_lib::{conditions::*, endpoints::*, images::*, *};
 
 mod attestation_key_register;
 mod conditions;
+mod machine_daemon;
 #[cfg(feature = "openshift")]
 mod openshift_images;
 mod reference_values;
 mod register_server;
 #[cfg(test)]
 mod test_utils;
+mod tls;
 mod trustee;
 use crate::conditions::*;
 
@@ -178,7 +180,7 @@ async fn handle_upgrade(
         .as_ref()
         .and_then(|s| s.observed_operator_version.as_deref());
 
-    // No need to upgrade if the version is the same as the COMPONENT_VERSION.
+    // Reconcile the daemon and TLS settings after install or upgrade is complete.
     if observed == Some(COMPONENT_VERSION) {
         if existing_status
             .as_ref()
@@ -193,7 +195,7 @@ async fn handle_upgrade(
                 .patch_status(name, &Default::default(), &patch)
                 .await?;
         }
-        return Ok(Some(LONG_REQUEUE));
+        return Ok(Some(reconcile_tls(ctx, cluster, state, conditions).await?));
     }
 
     // A previous upgrade failed and requires manual intervention;
@@ -267,6 +269,55 @@ async fn handle_upgrade(
     };
     update_status!(clusters, name, status)?;
     Ok(Some(LONG_REQUEUE))
+}
+
+async fn reconcile_tls(
+    ctx: &OperatorContext,
+    cluster: &TrustedExecutionCluster,
+    state: &ReconcileState,
+    conditions: &mut Option<Vec<Condition>>,
+) -> Result<Action> {
+    let owner = generate_owner_reference(cluster)?;
+    machine_daemon::reconcile(&ctx.client, owner.clone(), &ctx.daemon_image).await?;
+
+    let reg_secret = cluster.spec.register_server_secret.as_deref();
+    let ak_secret = cluster.spec.attestation_key_register_secret.as_deref();
+    let (trustee, registration, ak_registration) = tokio::join!(
+        tls::reconcile_trustee(&ctx.client, cluster, &owner),
+        tls::reconcile_registration(&ctx.client, REGISTER_SERVER_DEPLOYMENT, reg_secret),
+        tls::reconcile_registration(&ctx.client, ATTESTATION_KEY_REGISTER_DEPLOYMENT, ak_secret),
+    );
+    let (reason, action) = trustee.context("Failed to reconcile Trustee TLS")?;
+    if upsert_condition(conditions, certs_condition(cluster, reason)) {
+        let clusters: Api<TrustedExecutionCluster> = Api::default_namespaced(ctx.client.clone());
+        let status = TrustedExecutionClusterStatus {
+            conditions: conditions.clone(),
+            observed_operator_version: Some(COMPONENT_VERSION.to_string()),
+        };
+        update_status!(clusters, &state.name, status)?;
+    }
+    registration.context("Failed to reconcile register-server TLS")?;
+    ak_registration.context("Failed to reconcile attestation-key-register TLS")?;
+    Ok(action)
+}
+
+fn tls_secret_mapper(
+    secret: &Secret,
+    tecs: &Store<TrustedExecutionCluster>,
+) -> Vec<ObjectRef<TrustedExecutionCluster>> {
+    let name = secret.name_any();
+    let has_secret = |tec: &Arc<TrustedExecutionCluster>| {
+        let is_secret = |configured: &&Option<String>| configured.as_deref() == Some(&name);
+        let secrets = [
+            &tec.spec.trustee_secret,
+            &tec.spec.register_server_secret,
+            &tec.spec.attestation_key_register_secret,
+        ];
+        secrets.iter().any(is_secret)
+    };
+    let filter = tecs.state().into_iter().filter(has_secret);
+    let make_ref = |tec: Arc<TrustedExecutionCluster>| ObjectRef::from_obj(tec.as_ref());
+    filter.map(make_ref).collect::<Vec<_>>()
 }
 
 /// Performs a fresh install of the operator-managed components for a newly created cluster.
@@ -427,20 +478,17 @@ async fn converge_trustee(
         // Deployment or trustee-data ConfigMap is not deleted: old pods mount that
         // ConfigMap, and RollingUpdate (maxUnavailable=0) keeps them serving if the new image never becomes Ready.
 
-        install_trustee_configuration(client.clone(), cluster)
+        let owner_reference = generate_owner_reference(cluster)?;
+        let tls_volumes =
+            tls::tls_mount(&trustee_depl)?.map(|(volume, mount)| (volume.clone(), mount.clone()));
+        let has_certificate = tls_volumes.is_some();
+        install_trustee_resources(client.clone(), cluster, &owner_reference, has_certificate)
             .await
             .context("Failed to converge Trustee configuration")?;
 
-        let owner_reference = generate_owner_reference(cluster)?;
-        let trustee_secret = &cluster.spec.trustee_secret;
-        trustee::apply_kbs_deployment(
-            client.clone(),
-            owner_reference,
-            &desired_image,
-            trustee_secret,
-        )
-        .await
-        .context("Failed to apply Trustee Deployment")?;
+        trustee::apply_kbs_deployment(client.clone(), owner_reference, &desired_image, tls_volumes)
+            .await
+            .context("Failed to apply Trustee Deployment")?;
         info!("Trustee resources updated for upgrade to {desired_image}");
     }
 
@@ -543,31 +591,40 @@ async fn install_trustee_configuration(
     client: Client,
     cluster: &TrustedExecutionCluster,
 ) -> Result<()> {
-    let owner_reference = generate_owner_reference(cluster)?;
-
-    let trustee_secret = &cluster.spec.trustee_secret;
-    install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
-
+    let owner_ref = generate_owner_reference(cluster)?;
+    let (tls_volumes, tls_revision) = match cluster.spec.trustee_secret.as_deref() {
+        Some(configured) => {
+            let deployments: Api<Deployment> = Api::default_namespaced(client.clone());
+            let depl = deployments.get_opt(TRUSTEE_DEPLOYMENT).await?;
+            let secret =
+                tls::ensure_trustee_secret(&client, configured, depl.as_ref(), &owner_ref).await?;
+            tls::seed_machine_certs(&client, &owner_ref, tls::trustee_ca(&secret)?).await?;
+            let volume = tls::tls_volume(MANAGED_TRUSTEE_TLS);
+            let revision = tls::trustee_revision(&secret)?;
+            (Some(volume), Some(revision))
+        }
+        None => (None, None),
+    };
+    install_trustee_resources(client.clone(), cluster, &owner_ref, tls_volumes.is_some()).await?;
     let trustee_image = get_env(RELATED_IMAGE_TRUSTEE)?;
-    trustee::generate_kbs_deployment(client, owner_reference, &trustee_image, trustee_secret)
+    trustee::generate_kbs_deployment(client, owner_ref, &trustee_image, tls_volumes, tls_revision)
         .await
         .context("Failed to create the KBS deployment")?;
     info!("Generated the KBS deployment");
-
     Ok(())
 }
 
 /// Prepares the KBS configuration, auth Secret, and Service for an install or upgrade.
 /// Uses the client's default namespace, the cluster's KBS port, the supplied owner
-/// reference to create resources. Returns success once all three
+/// reference, and `has_certificate` to select HTTPS. Returns success once all three
 /// resources are ready for the Deployment to reference.
 async fn install_trustee_resources(
     client: Client,
     cluster: &TrustedExecutionCluster,
     owner_reference: &OwnerReference,
+    has_certificate: bool,
 ) -> Result<()> {
-    let trustee_secret = &cluster.spec.trustee_secret;
-    trustee::generate_trustee_data(client.clone(), owner_reference.clone(), trustee_secret)
+    trustee::generate_trustee_data(client.clone(), owner_reference.clone(), has_certificate)
         .await
         .context("Failed to create the KBS configuration configmap")?;
     info!("Generated configmap for the KBS configuration");
@@ -674,6 +731,7 @@ async fn main() -> Result<()> {
     ctx.secret_store = secret_store;
     ctx.image_store = image_store;
     ctx.deployment_store = deployment_store;
+    ctx.daemon_image = get_env(RELATED_IMAGE_MACHINE_DAEMON)?;
 
     #[cfg(feature = "openshift")]
     {
@@ -734,7 +792,23 @@ async fn main() -> Result<()> {
     #[cfg(feature = "openshift")]
     openshift_images::launch_rv_mc_controller(ctx.clone()).await;
 
-    Controller::new(cl, watcher::Config::default())
+    let deployments: Api<Deployment> = Api::default_namespaced(kube_client.clone());
+    let machines: Api<Machine> = Api::default_namespaced(kube_client.clone());
+    let daemonsets: Api<DaemonSet> = Api::default_namespaced(kube_client.clone());
+    let configmaps: Api<ConfigMap> = Api::default_namespaced(kube_client.clone());
+
+    let controller = Controller::new(cl, watcher::Config::default());
+    let tecs = controller.store();
+    controller
+        .owns(machines, Default::default())
+        .owns(daemonsets, Default::default())
+        .owns(deployments, Default::default())
+        .owns(configmaps, Default::default())
+        .watches(
+            Api::<Secret>::default_namespaced(kube_client),
+            Default::default(),
+            move |secret| tls_secret_mapper(&secret, &tecs),
+        )
         .run(reconcile, controller_error_policy, ctx)
         .for_each(controller_info)
         .await;
@@ -758,6 +832,11 @@ mod tests {
     // Compatibility paths that can be removed after 0.5.
     // - Backfill labels on legacy AttestationKey Secrets in
     //   `attestation_key_register::ensure_secret_label`.
+    // - Seed the managed TLS Secret from legacy Trustee mounts in
+    //   `tls::ensure_trustee_secret` and switch those mounts in
+    //   `tls::reconcile_trustee`. Keep hash-mismatch recovery for interrupted rotations.
+    // - Preserve legacy direct mounts during image upgrades in `converge_trustee`.
+    // - Read the CA from legacy direct mounts in `trustee::get_kbs_connection`.
     #[test]
     fn test_operator_version_below_0_5() {
         let version = env!("CARGO_PKG_VERSION");
@@ -1026,9 +1105,20 @@ mod tests {
             observed_generation: None,
         };
 
-        let clos = async |req: Request<Body>, _| panic!("unexpected API call: {req:?}");
+        let clos = async |req: Request<Body>, ctr| {
+            assert_eq!(req.method(), Method::PATCH);
+            if ctr == 0 {
+                assert!(req.uri().path().contains("daemonsets"));
+                Ok(serde_json::to_string(&DaemonSet::default()).unwrap())
+            } else {
+                let body = get_body_string(req).await;
+                assert!(body.contains(CERTS_UPDATED_CONDITION));
+                assert!(body.contains(CERTS_UPDATED_REASON));
+                Ok(serde_json::to_string(&dummy_cluster()).unwrap())
+            }
+        };
 
-        count_check!(0, clos, |client| {
+        count_check!(2, clos, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
                 conditions: Some(vec![installed, trustee_addr_set]),
@@ -1042,31 +1132,42 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile_installed_same_version_patches_new_trustee_address() {
         const RESOURCE_VERSION: &str = "42";
-        let clos = async |req: Request<Body>, _| {
-            assert_eq!(req.method(), Method::PATCH);
-            let patch: serde_json::Value =
-                serde_json::from_str(&get_body_string(req).await).unwrap();
-            assert_eq!(patch["metadata"]["resourceVersion"], RESOURCE_VERSION);
-            let status = &patch["status"];
-            assert!(status.get("observedOperatorVersion").is_none());
+        let clos = async |req: Request<Body>, ctr| match (ctr, req.method()) {
+            // handle_upgrade: Patch cluster status
+            (0, &Method::PATCH) => {
+                let patch: serde_json::Value =
+                    serde_json::from_str(&get_body_string(req).await).unwrap();
+                assert_eq!(patch["metadata"]["resourceVersion"], RESOURCE_VERSION);
+                let status = &patch["status"];
+                assert!(status.get("observedOperatorVersion").is_none());
 
-            let conditions = status["conditions"].as_array().unwrap();
-            assert_eq!(conditions.len(), 2);
-            let address = conditions
-                .iter()
-                .find(|c| c["type"] == KNOWN_TRUSTEE_ADDRESS_CONDITION)
-                .unwrap();
-            assert_eq!(address["reason"], KNOWN_TRUSTEE_ADDRESS_REASON);
-            assert_eq!(address["observedGeneration"], 2);
-            assert!(
-                conditions
-                    .iter()
-                    .any(|c| c["type"] == INSTALLED_CONDITION && c["status"] == "True")
-            );
-            Ok(serde_json::to_string(&dummy_cluster()).unwrap())
+                let conditions = status["conditions"].as_array().unwrap();
+                assert_eq!(conditions.len(), 2);
+                let check_address = |c: &serde_json::Value| {
+                    c["type"] == KNOWN_TRUSTEE_ADDRESS_CONDITION
+                        && c["reason"] == KNOWN_TRUSTEE_ADDRESS_REASON
+                        && c["observedGeneration"] == 2
+                };
+                assert!(conditions.iter().any(check_address));
+                let check_installed = |c: &serde_json::Value| {
+                    c["type"] == INSTALLED_CONDITION && c["status"] == "True"
+                };
+                assert!(conditions.iter().any(check_installed));
+                Ok(serde_json::to_string(&dummy_cluster()).unwrap())
+            }
+            // machine_daemon::reconcile: patch DaemonSet
+            (1, &Method::PATCH) => Ok(serde_json::to_string(&DaemonSet::default()).unwrap()),
+            // reconcile_tls: Patch cluster status again
+            (2, &Method::PATCH) => {
+                let body = &get_body_string(req).await;
+                let status = &serde_json::from_str::<serde_json::Value>(body).unwrap()["status"];
+                assert!(status.get("observedOperatorVersion").is_some());
+                Ok(serde_json::to_string(&dummy_cluster()).unwrap())
+            }
+            _ => panic!("unexpected API interaction: {req:?}, counter {ctr}"),
         };
 
-        count_check!(1, clos, |client| {
+        count_check!(3, clos, |client| {
             // The address was added to the spec after the generation-1 installation.
             let mut cluster = dummy_cluster();
             cluster.metadata.generation = Some(2);
@@ -1147,7 +1248,7 @@ mod tests {
             (1, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // converge_trustee: get_opt Deployment -- found with old image
             (2, &Method::GET) => {
-                let depl = dummy_deployment(TRUSTEE_DEPLOYMENT);
+                let depl = dummy_deployment(TRUSTEE_DEPLOYMENT, None, None);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
             // generate_trustee_data: ConfigMap already exists

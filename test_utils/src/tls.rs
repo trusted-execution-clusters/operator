@@ -38,7 +38,11 @@ pub async fn create_certificate(
     secret_name: &str,
     issuer_name: &str,
 ) -> Result<()> {
-    let domain = get_cluster_url(client, namespace, service_name, None).await?;
+    let domain = if service_name == REGISTER_SERVER_SERVICE {
+        register_server_dns_name(namespace)
+    } else {
+        get_cluster_url(client, namespace, service_name, None).await?
+    };
     let certs: Api<Certificate> = Api::namespaced(client.clone(), namespace);
     let cert = Certificate {
         metadata: ObjectMeta {

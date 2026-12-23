@@ -218,23 +218,18 @@ impl K8sPlatform for OpenShift {
         let certs: Api<Certificate> = Api::namespaced(self.client.clone(), &self.namespace);
         let cert = certs.get(cert_name).await?;
         let old_revision = cert.status.and_then(|st| st.revision).unwrap_or(0);
-        let cert_patch = match url {
-            OpenShiftHost::Ip(ip) => json!({
-                "spec": {
-                    "ipAddresses": [ip],
-                    "dnsNames": [],
-                }
-            }),
-            OpenShiftHost::Hostname(name) => json!({
-                "spec": {
-                    "dnsNames": [name],
-                    "ipAddresses": []
-                }
-            }),
+        let (hostname, ips) = match url {
+            OpenShiftHost::Ip(ip) => (None, vec![ip]),
+            OpenShiftHost::Hostname(name) => (Some(name), vec![]),
             OpenShiftHost::None => {
                 return Err(anyhow!("expected service {service}"));
             }
         };
+        let mut dns_names: Vec<_> = hostname.into_iter().collect();
+        if service == REGISTER_SERVER_SERVICE {
+            dns_names.push(register_server_dns_name(&self.namespace));
+        }
+        let cert_patch = json!({ "spec": { "ipAddresses": ips, "dnsNames": dns_names } });
         let cert_merge = Patch::Merge(cert_patch);
         certs.patch(cert_name, &pp, &cert_merge).await?;
 

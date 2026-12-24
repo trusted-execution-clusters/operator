@@ -551,10 +551,16 @@ async fn install_trustee_configuration(
     let client = ctx.client.clone();
     let signer_ref =
         reflector::ObjectRef::new(TRUSTEE_AS_SECRET).within(client.default_namespace());
-    let signer = ctx
-        .secret_store
-        .get(&signer_ref)
-        .context("Trustee AS signing Secret missing from cache")?;
+    let signer = match ctx.secret_store.get(&signer_ref) {
+        Some(signer) => signer,
+        // Cache sync is best-effort. Confirm a miss before marking an upgrade failed.
+        None => Arc::new(
+            Api::<Secret>::default_namespaced(client.clone())
+                .get(TRUSTEE_AS_SECRET)
+                .await
+                .context("Failed to load Trustee AS signing Secret")?,
+        ),
+    };
     trustee::validate_signer(&signer)?;
     let trustee_secret = &cluster.spec.trustee_secret;
     install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
@@ -1169,12 +1175,17 @@ mod tests {
                 let depl = dummy_deployment(TRUSTEE_DEPLOYMENT);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
+            // With an empty cache, fetch the signer before updating Trustee.
+            (3, &Method::GET) => {
+                assert!(req.uri().path().ends_with(TRUSTEE_AS_SECRET));
+                Ok(serde_json::to_string(&crate::test_utils::signer_secret()).unwrap())
+            }
             // generate_trustee_data: ConfigMap already exists
-            (3, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
+            (4, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
             // generate_trustee_data: patch ConfigMap -- fail
-            (4, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            (5, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
             // Final Upgrade=Failed status patch
-            (5, &Method::PATCH) => {
+            (6, &Method::PATCH) => {
                 let body = get_body_string(req).await;
                 assert!(
                     body.contains(UPGRADE_FAILED),
@@ -1189,7 +1200,7 @@ mod tests {
             _ => panic!("unexpected API interaction: {req:?}, counter {ctr}"),
         };
 
-        count_check!(6, clos, |client| {
+        count_check!(7, clos, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
                 conditions: Some(vec![installed]),
@@ -1197,7 +1208,7 @@ mod tests {
             });
             with_related_images(async {
                 let result =
-                    reconcile(Arc::new(cluster), Arc::new(context_with_signer(client))).await;
+                    reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;
                 assert_eq!(result.unwrap(), LONG_REQUEUE);
             })
             .await;

@@ -375,11 +375,14 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_machine, generate_ignition, EndpointInfo, Machine};
+    use super::{bind_handler, create_machine, generate_ignition, AppState, EndpointInfo, Machine};
+    use axum::{body::Bytes, extract::State};
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
     use http::{Method, Request, StatusCode};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
     use kube::api::ObjectList;
     use kube::api::ObjectMeta;
+    use kube::runtime::events::{Recorder, Reporter};
     use trusted_cluster_operator_lib::MachineSpec;
     use trusted_cluster_operator_lib::TrustedExecutionCluster;
     use trusted_cluster_operator_test_utils::mock_client::*;
@@ -391,6 +394,76 @@ mod tests {
             metadata: Default::default(),
             items: vec![dummy_cluster()],
         }
+    }
+
+    fn app_state(client: kube::Client) -> AppState {
+        let reporter = Reporter {
+            controller: "register-server".into(),
+            instance: None,
+        };
+        AppState {
+            recorder: Recorder::new(client.clone(), reporter),
+            client,
+        }
+    }
+
+    fn dummy_endpoints() -> EndpointInfo {
+        EndpointInfo {
+            trustee_addr: "trustee.example:8080".into(),
+            trustee_ca_cert: Some("trustee-ca".into()),
+            ak_registration_addr: None,
+            ak_registration_ca_cert: None,
+        }
+    }
+
+    #[test]
+    fn bind_script_uses_trustee_endpoint_and_ca() {
+        let config = generate_ignition("test-id", &dummy_endpoints());
+        let files = config.storage.unwrap().files.unwrap();
+        let source = files[0].contents.as_ref().unwrap().source.as_ref().unwrap();
+        let bytes = BASE64_STANDARD
+            .decode(source.strip_prefix("data:;base64,").unwrap())
+            .unwrap();
+        let script = String::from_utf8(bytes).unwrap();
+        assert!(script.contains("TRUSTEE_URL='https://trustee.example:8080'"));
+        assert!(script.contains("CA_CERT='trustee-ca'"));
+        assert!(script.contains("$TRUSTEE_URL/kbs/v0/proxy/registration/bind"));
+    }
+
+    #[tokio::test]
+    async fn bind_accepts_json_without_content_type() {
+        let clos = async |req: Request<kube::client::Body>, _| {
+            assert_eq!(req.method(), Method::PATCH);
+            assert!(req
+                .uri()
+                .path()
+                .ends_with("/machine-12345678-1234-4234-8234-123456789abc"));
+            let patch: serde_json::Value =
+                serde_json::from_str(&get_body_string(req).await).unwrap();
+            assert_eq!(patch["spec"]["providerID"], "azure:///vm");
+            Ok(serde_json::to_string(&dummy_machine()).unwrap())
+        };
+        count_check!(1, clos, |client| {
+            let body = Bytes::from_static(
+                br#"{"uuid":"12345678-1234-4234-8234-123456789abc","providerID":"azure:///vm"}"#,
+            );
+            assert_eq!(
+                bind_handler(State(app_state(client)), body).await,
+                StatusCode::OK
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_invalid_json_before_patching() {
+        let clos = async |_, _| panic!("unexpected API request");
+        count_check!(0, clos, |client| {
+            let body = Bytes::from_static(b"invalid");
+            assert_eq!(
+                bind_handler(State(app_state(client)), body).await,
+                StatusCode::BAD_REQUEST
+            );
+        });
     }
 
     #[tokio::test]

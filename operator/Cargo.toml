@@ -28,7 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 toml = "1.1.2"
-kbs-client = {git = "https://github.com/confidential-containers/trustee.git", rev = "e65897a9ad4eb3ac69fa2ec75ed831200eb2acd7", default-features = false, features = ["native-tls"] }
+kbs-client = {git = "https://github.com/confidential-containers/trustee.git", rev = "v0.23.0", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem"] }
 jsonwebtoken-openssl = "3.0.0"
 

@@ -417,20 +417,22 @@ async fn converge_trustee(
     };
     let desired_image = get_env(RELATED_IMAGE_TRUSTEE)?;
 
-    // Current image of the trustee deployment.
-    let live_image = trustee_depl
-        .spec
-        .as_ref()
-        .and_then(|s| s.template.spec.as_ref())
+    let template = trustee_depl.spec.as_ref().map(|s| &s.template);
+    let live_image = template
+        .and_then(|t| t.spec.as_ref())
         .and_then(|ps| ps.containers.first())
         .and_then(|c| c.image.as_deref());
+    let endpoint = trustee::registration_endpoint(client.default_namespace(), &cluster.spec);
+    let live_endpoint = template
+        .and_then(|t| t.metadata.as_ref())
+        .and_then(|m| m.annotations.as_ref())
+        .and_then(|a| a.get(trustee::REGISTRATION_ENDPOINT_ANNOTATION));
 
-    // If the image is already at the desired version, no need to update.
-    if live_image == Some(desired_image.as_str()) {
-        info!("Trustee image already at desired version, re-syncing API state");
+    if live_image == Some(desired_image.as_str()) && live_endpoint == Some(&endpoint) {
+        info!("Trustee Deployment already up to date, re-syncing API state");
     } else {
         info!(
-            "Trustee image drift detected: live={} desired={desired_image}",
+            "Updating Trustee Deployment: live={} desired={desired_image}, registration endpoint={endpoint}",
             live_image.unwrap_or("<none>")
         );
 

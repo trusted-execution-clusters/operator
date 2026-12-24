@@ -47,6 +47,9 @@ const TRUSTEE_DATA_DIR: &str = "/etc/kbs";
 const KBS_CONFIG_FILE: &str = "kbs-config.toml";
 const REGISTER_SERVER_CA_PATH: &str = "/etc/ssl/certs/register-server-ca.pem";
 
+pub(crate) const REGISTRATION_ENDPOINT_ANNOTATION: &str =
+    "trusted-execution-clusters.io/registration-endpoint";
+
 pub(crate) const TRUSTEE_DATA_MAP: &str = "trustee-data";
 const TRUSTEE_AUTH_SECRET: &str = "trustee-auth";
 const TRUSTEE_AUTH_KEY_DIR: &str = "/opt/trustee/keys";
@@ -699,6 +702,7 @@ async fn build_kbs_deployment(
         "app".to_string(),
         TRUSTEE_APP_LABEL.to_string(),
     )]));
+    let endpoint = registration_endpoint(client.default_namespace(), spec);
     let serving_tls = read_certificate(client.clone(), &spec.trustee_secret, TLS_DIR, None).await?;
     let registration_ca = read_certificate(
         client,
@@ -736,6 +740,11 @@ async fn build_kbs_deployment(
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: selector,
+                    // KBS reads its ConfigMap at startup. Roll the pod when its upstream changes.
+                    annotations: Some(BTreeMap::from([(
+                        REGISTRATION_ENDPOINT_ANNOTATION.to_string(),
+                        endpoint,
+                    )])),
                     ..Default::default()
                 }),
                 spec: Some(pod_spec),

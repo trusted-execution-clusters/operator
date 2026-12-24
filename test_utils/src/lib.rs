@@ -793,10 +793,7 @@ impl TestContext {
         }
 
         let platform = get_k8s_platform(&self.client, &self.test_namespace);
-        let svc = REGISTER_SERVER_SERVICE;
-        let depl = REGISTER_SERVER_DEPLOYMENT;
         let test_name = &self.test_name;
-        platform.expose(svc, depl, REG_CERT, test_name).await?;
         let svc = TRUSTEE_SERVICE;
         let depl = TRUSTEE_DEPLOYMENT;
         platform.expose(svc, depl, TRUSTEE_CERT, test_name).await?;

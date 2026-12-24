@@ -33,10 +33,8 @@ The cluster can be simply created by running:
 ```console
 make cluster-up
 ```
-The kind cluster exposes 3 ports on the host:
-+ port 8080: for the KBS (Key Broker Server)
-+ port 8000: for the machine registration
-+ port 8001: for the trusted attestation key registration
+The kind cluster maps port 8080 for KBS, including the registration proxy,
+and port 8001 for attestation key registration.
 
 These ports can be used in order to access the endpoint if you are creating the VMs externally to the cluster, for example via Libvirt.
 

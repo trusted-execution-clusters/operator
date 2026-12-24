@@ -22,7 +22,7 @@ The operator consists of several interconnected components:
 
 ### Registration Server Deployment
 
-The operator deploys a registration server in the cluster that serves as the entrypoint for new machines joining the trusted cluster.
+The operator deploys the registration server behind a ClusterIP Service. Its ingress NetworkPolicy allows TCP port 8000 from KBS pods in the same namespace.
 
 
 #### Registration Server Responsibilities

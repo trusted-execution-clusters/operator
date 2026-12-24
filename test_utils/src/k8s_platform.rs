@@ -21,7 +21,6 @@ const CLUSTER_URL_ENV: &str = "CLUSTER_URL";
 const SET_CLUSTER_ERR: &str = "Set $CLUSTER_URL when $PLATFORM is none of: kind, openshift";
 const EXPOSE_MAX_ATTEMPTS: u32 = 3;
 const KIND_TRUSTEE_PORT: i32 = 31000;
-const KIND_REGISTER_SERVER_PORT: i32 = 31001;
 const KIND_ATTESTATION_KEY_REGISTER_PORT: i32 = 31002;
 
 #[async_trait::async_trait]
@@ -77,11 +76,6 @@ impl K8sPlatform for Kind {
         }
         let (app_label, port, node_port) = match service {
             TRUSTEE_SERVICE => Ok((TRUSTEE_APP_LABEL, TRUSTEE_PORT, KIND_TRUSTEE_PORT)),
-            REGISTER_SERVER_SERVICE => Ok((
-                REGISTER_SERVER_APP_LABEL,
-                REGISTER_SERVER_PORT,
-                KIND_REGISTER_SERVER_PORT,
-            )),
             ATTESTATION_KEY_REGISTER_SERVICE => Ok((
                 ATTESTATION_KEY_REGISTER_APP_LABEL,
                 ATTESTATION_KEY_REGISTER_PORT,
@@ -225,10 +219,7 @@ impl K8sPlatform for OpenShift {
                 return Err(anyhow!("expected service {service}"));
             }
         };
-        let mut dns_names: Vec<_> = hostname.into_iter().collect();
-        if service == REGISTER_SERVER_SERVICE {
-            dns_names.push(register_server_dns_name(&self.namespace));
-        }
+        let dns_names: Vec<_> = hostname.into_iter().collect();
         let cert_patch = json!({ "spec": { "ipAddresses": ips, "dnsNames": dns_names } });
         let cert_merge = Patch::Merge(cert_patch);
         certs.patch(cert_name, &pp, &cert_merge).await?;

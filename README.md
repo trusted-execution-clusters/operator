@@ -116,6 +116,8 @@ docker login quay.io
 (cd /tmp && operator-sdk olm install)
 ```
 
+Before creating the `TrustedExecutionCluster`, follow the [cert-manager guide](docs/usage/tls.md) to provision the required Trustee attestation signing certificates and any optional service TLS certificates.
+
 **2. Set Environment Variables**
 
 Define the container registry, image tag, and CLI.

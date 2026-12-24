@@ -8,8 +8,9 @@ use kube::{Api, Client, api::ObjectMeta};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::{k8s_platform::get_cluster_url, scaled_timeout, wait_for_resource_created};
-use trusted_cluster_operator_lib::{certificates::*, endpoints::*, issuers::*};
+use trusted_cluster_operator_lib::{TRUSTEE_AS_SECRET, certificates::*, endpoints::*, issuers::*};
 
+const TRUSTEE_AS_MANIFEST: &str = include_str!("../../config/cert-manager/trustee-as.yaml");
 pub const ROOT_CERT: &str = "root-cert";
 const ROOT_SECRET: &str = "root-secret";
 pub const REG_SECRET: &str = "reg-srv-secret";
@@ -121,8 +122,64 @@ pub async fn set_certificates(client: &Client, namespace: &str) -> anyhow::Resul
     create_certificate(client, namespace, svc, ATT_REG_CERT, secret, issuer_name).await?;
 
     let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    for secret in [REG_SECRET, TRUSTEE_SECRET, ATT_REG_SECRET] {
+    let (ca, issuer, signer) = parse_as_manifest(TRUSTEE_AS_MANIFEST)?;
+    certs.create(&Default::default(), &ca).await?;
+    issuers.create(&Default::default(), &issuer).await?;
+    certs.create(&Default::default(), &signer).await?;
+    for secret in [
+        REG_SECRET,
+        TRUSTEE_SECRET,
+        ATT_REG_SECRET,
+        TRUSTEE_AS_SECRET,
+    ] {
         wait_for_resource_created(&secrets, secret, scaled_timeout(60)).await?;
     }
     Ok(())
+}
+
+fn parse_as_manifest(manifest: &str) -> Result<(Certificate, Issuer, Certificate)> {
+    use serde::Deserialize;
+
+    let (mut ca, mut issuer, mut signer) = (None, None, None);
+    for document in serde_yaml::Deserializer::from_str(manifest) {
+        let resource = serde_yaml::Value::deserialize(document)?;
+        match resource["kind"].as_str() {
+            Some("Certificate") => {
+                let cert: Certificate = serde_yaml::from_value(resource)?;
+                let slot = if cert.spec.is_ca == Some(true) {
+                    &mut ca
+                } else {
+                    &mut signer
+                };
+                anyhow::ensure!(
+                    slot.replace(cert).is_none(),
+                    "duplicate AS certificate role"
+                );
+            }
+            Some("Issuer") => {
+                let value: Issuer = serde_yaml::from_value(resource)?;
+                anyhow::ensure!(issuer.replace(value).is_none(), "duplicate AS issuer");
+            }
+            kind => anyhow::bail!("unexpected AS manifest kind: {kind:?}"),
+        }
+    }
+    Ok((
+        ca.context("missing AS CA")?,
+        issuer.context("missing AS issuer")?,
+        signer.context("missing AS signer")?,
+    ))
+}
+
+#[test]
+fn as_manifest_accepts_reordered_documents() {
+    let (ca, issuer, signer) = parse_as_manifest(TRUSTEE_AS_MANIFEST).unwrap();
+    let reordered = [
+        serde_yaml::to_string(&signer).unwrap(),
+        serde_yaml::to_string(&ca).unwrap(),
+        serde_yaml::to_string(&issuer).unwrap(),
+    ]
+    .join("---\n");
+    let (ca, issuer, signer) = parse_as_manifest(&reordered).unwrap();
+    assert_eq!(signer.spec.secret_name, TRUSTEE_AS_SECRET);
+    assert_eq!(issuer.spec.ca.unwrap().secret_name, ca.spec.secret_name);
 }

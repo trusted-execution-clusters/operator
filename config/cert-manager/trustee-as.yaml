@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Uri Lublin <uril@redhat.com>
+#
+# SPDX-License-Identifier: CC0-1.0
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: trustee-as-ca
+spec:
+  isCA: true
+  commonName: trustee-as-ca
+  secretName: trustee-as-ca-secret
+  issuerRef:
+    name: root-issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: trustee-as-issuer
+spec:
+  ca:
+    secretName: trustee-as-ca-secret
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: trustee-as-signer
+spec:
+  commonName: trustee-as-signer
+  secretName: trustee-as-signer-secret
+  issuerRef:
+    name: trustee-as-issuer
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - digital signature

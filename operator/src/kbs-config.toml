@@ -13,7 +13,8 @@ authorization_mode = "AuthenticatedAuthorization"
   acls = [{ role = "admin", allowed_endpoints = "^/kbs/.+$" }]
 
 [attestation_token]
-insecure_header_jwk = true
+insecure_header_jwk = false
+trusted_certs_paths = ["/opt/trustee/as/ca.crt"]
 
 [attestation_service]
 type = "coco_as_builtin"
@@ -21,6 +22,10 @@ timeout = 5
 
   [attestation_service.attestation_token_broker]
   duration_min = 5
+
+  [attestation_service.attestation_token_broker.signer]
+  key_path = "/opt/trustee/as/tls.key"
+  cert_path = "/opt/trustee/as/tls.crt"
 
   [attestation_service.rvps_config]
   type = "BuiltIn"

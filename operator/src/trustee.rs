@@ -39,7 +39,9 @@ use operator::{ControllerError, OperatorContext, TLS_DIR, controller_error_polic
 use operator::{controller_info, create_or_info_if_exists, read_certificate};
 use trusted_cluster_operator_lib::conditions::COMMITTED_CONDITION;
 use trusted_cluster_operator_lib::reference_values::status_to_tpm_events;
-use trusted_cluster_operator_lib::{ApprovedImage, ApprovedImageStatusPcrs, endpoints::*};
+use trusted_cluster_operator_lib::{
+    ApprovedImage, ApprovedImageStatusPcrs, TRUSTEE_AS_SECRET, endpoints::*,
+};
 
 const TRUSTEE_DATA_DIR: &str = "/etc/kbs";
 const KBS_CONFIG_FILE: &str = "kbs-config.toml";
@@ -47,6 +49,8 @@ const KBS_CONFIG_FILE: &str = "kbs-config.toml";
 pub(crate) const TRUSTEE_DATA_MAP: &str = "trustee-data";
 const TRUSTEE_AUTH_SECRET: &str = "trustee-auth";
 const TRUSTEE_AUTH_KEY_DIR: &str = "/opt/trustee/keys";
+const TRUSTEE_AS_FILES: [&str; 3] = ["ca.crt", "tls.crt", "tls.key"];
+const TRUSTEE_AS_DIR: &str = "/opt/trustee/as";
 const TRUSTEE_STORAGE_VOLUME: &str = "trustee-storage";
 const TRUSTEE_STORAGE_DIR: &str = "/opt/trustee/storage";
 pub(crate) const TRUSTEE_AUTH_PUB_KEY: &str = "public.pub";
@@ -581,7 +585,43 @@ pub async fn generate_kbs_service(
     create_or_info_if_exists(client, &service).await
 }
 
-fn generate_kbs_volume_templates() -> [(&'static str, &'static str, Volume); 3] {
+pub fn validate_signer(secret: &Secret) -> Result<()> {
+    use openssl::{nid::Nid, pkey::PKey, x509::X509};
+
+    let file = |name: &str| {
+        secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(name))
+            .map(|bytes| bytes.0.as_slice())
+            .filter(|bytes| !bytes.is_empty())
+            .with_context(|| format!("{TRUSTEE_AS_SECRET} missing or empty {name}"))
+    };
+    let ca = file("ca.crt")?;
+    let cert = file("tls.crt")?;
+    let key = file("tls.key")?;
+
+    X509::from_pem(ca).context("Invalid Trustee AS ca.crt PEM")?;
+    let cert = X509::from_pem(cert).context("Invalid Trustee AS tls.crt PEM")?;
+    // Expect an unencrypted private key. Supply an empty passphrase
+    // to prevent OpenSSL from prompting for a password.
+    let key = PKey::private_key_from_pem_passphrase(key, b"")
+        .context("Invalid Trustee AS tls.key PEM")?;
+    anyhow::ensure!(
+        key.ec_key().ok().and_then(|ec| ec.group().curve_name()) == Some(Nid::X9_62_PRIME256V1),
+        "{TRUSTEE_AS_SECRET} tls.key must be ECDSA P-256"
+    );
+    let public_key = cert
+        .public_key()
+        .context("Invalid Trustee AS tls.crt public key")?;
+    anyhow::ensure!(
+        key.public_eq(&public_key),
+        "{TRUSTEE_AS_SECRET} tls.key does not match tls.crt"
+    );
+    Ok(())
+}
+
+fn generate_kbs_volume_templates() -> [(&'static str, &'static str, Volume); 4] {
     [
         (
             TRUSTEE_DATA_MAP,
@@ -605,6 +645,26 @@ fn generate_kbs_volume_templates() -> [(&'static str, &'static str, Volume); 3] 
                         path: TRUSTEE_AUTH_PUB_KEY.to_string(),
                         ..Default::default()
                     }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            TRUSTEE_AS_SECRET,
+            TRUSTEE_AS_DIR,
+            Volume {
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(TRUSTEE_AS_SECRET.into()),
+                    items: Some(
+                        TRUSTEE_AS_FILES
+                            .map(|key| KeyToPath {
+                                key: key.into(),
+                                path: key.into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                    ),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -636,6 +696,7 @@ fn generate_kbs_pod_spec(image: &str, tls_volumes: Option<(Volume, VolumeMount)>
         .map(|(name, mount_path, _)| VolumeMount {
             name: name.to_string(),
             mount_path: mount_path.to_string(),
+            read_only: (*name == TRUSTEE_AS_SECRET).then_some(true),
             ..Default::default()
         })
         .collect();
@@ -761,6 +822,107 @@ mod tests {
     use trusted_cluster_operator_lib::conditions::COMMITTED_CONDITION;
     use trusted_cluster_operator_test_utils::mock_client::*;
     use trusted_cluster_operator_test_utils::test_error_method;
+
+    #[test]
+    fn signer_required_with_and_without_https() {
+        for https in [false, true] {
+            let config: toml::Table = toml::from_str(&generate_kbs_config(https).unwrap()).unwrap();
+            let token = &config["attestation_token"];
+            assert_eq!(token["insecure_header_jwk"].as_bool(), Some(false));
+            assert_eq!(
+                token["trusted_certs_paths"][0].as_str(),
+                Some("/opt/trustee/as/ca.crt")
+            );
+            let signer = &config["attestation_service"]["attestation_token_broker"]["signer"];
+            assert_eq!(signer["key_path"].as_str(), Some("/opt/trustee/as/tls.key"));
+            assert_eq!(
+                signer["cert_path"].as_str(),
+                Some("/opt/trustee/as/tls.crt")
+            );
+
+            let pod = generate_kbs_pod_spec("kbs", https.then(Default::default));
+            let mounts = pod.containers[0].volume_mounts.as_ref().unwrap();
+            let mount = mounts.iter().find(|m| m.name == TRUSTEE_AS_SECRET).unwrap();
+            assert_eq!(mount.mount_path, "/opt/trustee/as");
+            assert_eq!(mount.read_only, Some(true));
+            let volume = pod
+                .volumes
+                .unwrap()
+                .into_iter()
+                .find(|v| v.name == TRUSTEE_AS_SECRET)
+                .unwrap();
+            let source = volume.secret.unwrap();
+            assert_eq!(source.secret_name.as_deref(), Some(TRUSTEE_AS_SECRET));
+            let keys: Vec<_> = source
+                .items
+                .unwrap()
+                .into_iter()
+                .map(|item| item.key)
+                .collect();
+            assert_eq!(keys, ["ca.crt", "tls.crt", "tls.key"]);
+        }
+    }
+
+    // Verify that all three signing Secret entries are required,
+    // nonempty, and contain valid PEM data.
+    #[test]
+    fn signer_requires_valid_files() {
+        let valid = signer_secret();
+        validate_signer(&valid).unwrap();
+        for name in TRUSTEE_AS_FILES {
+            let mut secret = valid.clone();
+            secret.data.as_mut().unwrap().remove(name);
+            assert!(
+                validate_signer(&secret)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(name)
+            );
+            for bytes in [vec![], b"invalid PEM".to_vec()] {
+                secret
+                    .data
+                    .as_mut()
+                    .unwrap()
+                    .insert(name.into(), k8s_openapi::ByteString(bytes));
+                assert!(
+                    validate_signer(&secret)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(name)
+                );
+            }
+        }
+    }
+
+    // Verify that the private key matches the signing certificate
+    // and uses the required ECDSA P-256 algorithm.
+    #[test]
+    fn signer_rejects_mismatched_and_unsupported_keys() {
+        let mut secret = signer_secret();
+        let other = signer_secret();
+        secret
+            .data
+            .as_mut()
+            .unwrap()
+            .insert("tls.key".into(), other.data.unwrap()["tls.key"].clone());
+        assert!(
+            validate_signer(&secret)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        let key = openssl::pkey::PKey::generate_ed25519().unwrap();
+        secret.data.as_mut().unwrap().insert(
+            "tls.key".into(),
+            k8s_openapi::ByteString(key.private_key_to_pem_pkcs8().unwrap()),
+        );
+        assert!(
+            validate_signer(&secret)
+                .unwrap_err()
+                .to_string()
+                .contains("P-256")
+        );
+    }
 
     fn reference_values_from(reference_values: &[ReferenceValue], rv_name: &str) -> Vec<String> {
         let rv = reference_values

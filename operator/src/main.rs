@@ -549,6 +549,13 @@ async fn install_trustee_configuration(
     let owner_reference = generate_owner_reference(cluster)?;
 
     let client = ctx.client.clone();
+    let signer_ref =
+        reflector::ObjectRef::new(TRUSTEE_AS_SECRET).within(client.default_namespace());
+    let signer = ctx
+        .secret_store
+        .get(&signer_ref)
+        .context("Trustee AS signing Secret missing from cache")?;
+    trustee::validate_signer(&signer)?;
     let trustee_secret = &cluster.spec.trustee_secret;
     install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
 
@@ -755,6 +762,15 @@ mod tests {
     use kube::api::ObjectList;
     use kube::client::Body;
 
+    fn context_with_signer(client: Client) -> OperatorContext {
+        let mut ctx = OperatorContext::new(client);
+        let mut signer = crate::test_utils::signer_secret();
+        signer.metadata.name = Some(TRUSTEE_AS_SECRET.into());
+        signer.metadata.namespace = Some(ctx.client.default_namespace().into());
+        ctx.secret_store = store_with(vec![signer]);
+        ctx
+    }
+
     use super::*;
     use crate::test_utils::{dummy_deployment, store_with, with_related_images};
     use trusted_cluster_operator_test_utils::mock_client::*;
@@ -889,8 +905,7 @@ mod tests {
             observed_generation: None,
         };
 
-        // generate_trustee_data does get_opt (GET, 404) then create (POST).
-        // Remaining installs are POSTs. Final call is a status PATCH.
+        // A cached signer makes the trustee-data ConfigMap the first API request.
         let clos = async |req: Request<Body>, ctr| {
             if ctr == 0 && req.method() == Method::GET {
                 // get_opt for trustee-data ConfigMap: not found on fresh install
@@ -945,9 +960,9 @@ mod tests {
             observed_operator_version: None,
         });
         count_check!(10, clos, |client| {
+            let ctx = context_with_signer(client);
             with_related_images(async {
-                let result =
-                    reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;
+                let result = reconcile(Arc::new(cluster), Arc::new(ctx)).await;
                 assert_eq!(result.unwrap(), LONG_REQUEUE);
             })
             .await;
@@ -1182,7 +1197,7 @@ mod tests {
             });
             with_related_images(async {
                 let result =
-                    reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;
+                    reconcile(Arc::new(cluster), Arc::new(context_with_signer(client))).await;
                 assert_eq!(result.unwrap(), LONG_REQUEUE);
             })
             .await;

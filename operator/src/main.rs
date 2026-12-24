@@ -294,7 +294,7 @@ async fn handle_fresh_install(
         update_status!(clusters, name, status)?;
     }
 
-    if let Err(e) = install_components(&ctx.client, cluster).await {
+    if let Err(e) = install_components(ctx, cluster).await {
         // warn with `:?` to also get context
         warn!("Installation of a component failed: {e:?}\nRequeueing...");
         return Ok(Action::requeue(Duration::from_secs(60)));
@@ -314,10 +314,13 @@ async fn handle_fresh_install(
     Ok(LONG_REQUEUE)
 }
 
-async fn install_components(client: &Client, cluster: &TrustedExecutionCluster) -> Result<()> {
-    install_trustee_configuration(client.clone(), cluster).await?;
-    install_register_server(client.clone(), cluster).await?;
-    install_attestation_key_register(client.clone(), cluster).await?;
+async fn install_components(
+    ctx: &OperatorContext,
+    cluster: &TrustedExecutionCluster,
+) -> Result<()> {
+    install_trustee_configuration(ctx, cluster).await?;
+    install_register_server(ctx.client.clone(), cluster).await?;
+    install_attestation_key_register(ctx.client.clone(), cluster).await?;
     Ok(())
 }
 
@@ -427,7 +430,7 @@ async fn converge_trustee(
         // Deployment or trustee-data ConfigMap is not deleted: old pods mount that
         // ConfigMap, and RollingUpdate (maxUnavailable=0) keeps them serving if the new image never becomes Ready.
 
-        install_trustee_configuration(client.clone(), cluster)
+        install_trustee_configuration(ctx, cluster)
             .await
             .context("Failed to converge Trustee configuration")?;
 
@@ -540,11 +543,12 @@ async fn converge_related_image(
 }
 
 async fn install_trustee_configuration(
-    client: Client,
+    ctx: &OperatorContext,
     cluster: &TrustedExecutionCluster,
 ) -> Result<()> {
     let owner_reference = generate_owner_reference(cluster)?;
 
+    let client = ctx.client.clone();
     let trustee_secret = &cluster.spec.trustee_secret;
     install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
 

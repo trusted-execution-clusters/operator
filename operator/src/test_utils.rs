@@ -281,3 +281,39 @@ pub fn dummy_deployment(name: &str) -> Deployment {
         ..Default::default()
     }
 }
+
+/// Generate a self-signed ECDSA P-256 certificate and matching
+/// private key for testing Trustee AS signing Secret validation.
+pub fn signer_secret() -> Secret {
+    use k8s_openapi::ByteString;
+    use openssl::{
+        asn1::Asn1Time,
+        ec::{EcGroup, EcKey},
+        hash::MessageDigest,
+        nid::Nid,
+        pkey::PKey,
+        x509::X509,
+    };
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let mut cert = X509::builder().unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let pem = ByteString(cert.build().to_pem().unwrap());
+    Secret {
+        data: Some(BTreeMap::from([
+            ("ca.crt".into(), pem.clone()),
+            ("tls.crt".into(), pem),
+            (
+                "tls.key".into(),
+                ByteString(key.private_key_to_pem_pkcs8().unwrap()),
+            ),
+        ])),
+        ..Default::default()
+    }
+}

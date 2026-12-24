@@ -42,6 +42,8 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub const TRUSTEE_AS_SECRET: &str = "trustee-as-signer-secret";
+
 /// Finalizer added to the Secret backing an AttestationKey.
 pub const ATTESTATION_KEY_SECRET_FINALIZER: &str =
     "trusted-execution-clusters.io/attestationkey-secret-finalizer";

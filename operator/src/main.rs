@@ -294,7 +294,7 @@ async fn handle_fresh_install(
         update_status!(clusters, name, status)?;
     }
 
-    if let Err(e) = install_components(&ctx.client, cluster).await {
+    if let Err(e) = install_components(ctx, cluster).await {
         // warn with `:?` to also get context
         warn!("Installation of a component failed: {e:?}\nRequeueing...");
         return Ok(Action::requeue(Duration::from_secs(60)));
@@ -314,10 +314,13 @@ async fn handle_fresh_install(
     Ok(LONG_REQUEUE)
 }
 
-async fn install_components(client: &Client, cluster: &TrustedExecutionCluster) -> Result<()> {
-    install_trustee_configuration(client.clone(), cluster).await?;
-    install_register_server(client.clone(), cluster).await?;
-    install_attestation_key_register(client.clone(), cluster).await?;
+async fn install_components(
+    ctx: &OperatorContext,
+    cluster: &TrustedExecutionCluster,
+) -> Result<()> {
+    install_trustee_configuration(ctx, cluster).await?;
+    install_register_server(ctx.client.clone(), cluster).await?;
+    install_attestation_key_register(ctx.client.clone(), cluster).await?;
     Ok(())
 }
 
@@ -427,7 +430,7 @@ async fn converge_trustee(
         // Deployment or trustee-data ConfigMap is not deleted: old pods mount that
         // ConfigMap, and RollingUpdate (maxUnavailable=0) keeps them serving if the new image never becomes Ready.
 
-        install_trustee_configuration(client.clone(), cluster)
+        install_trustee_configuration(ctx, cluster)
             .await
             .context("Failed to converge Trustee configuration")?;
 
@@ -540,11 +543,25 @@ async fn converge_related_image(
 }
 
 async fn install_trustee_configuration(
-    client: Client,
+    ctx: &OperatorContext,
     cluster: &TrustedExecutionCluster,
 ) -> Result<()> {
     let owner_reference = generate_owner_reference(cluster)?;
 
+    let client = ctx.client.clone();
+    let signer_ref =
+        reflector::ObjectRef::new(TRUSTEE_AS_SECRET).within(client.default_namespace());
+    let signer = match ctx.secret_store.get(&signer_ref) {
+        Some(signer) => signer,
+        // Cache sync is best-effort. Confirm a miss before marking an upgrade failed.
+        None => Arc::new(
+            Api::<Secret>::default_namespaced(client.clone())
+                .get(TRUSTEE_AS_SECRET)
+                .await
+                .context("Failed to load Trustee AS signing Secret")?,
+        ),
+    };
+    trustee::validate_signer(&signer)?;
     let trustee_secret = &cluster.spec.trustee_secret;
     install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
 
@@ -751,6 +768,15 @@ mod tests {
     use kube::api::ObjectList;
     use kube::client::Body;
 
+    fn context_with_signer(client: Client) -> OperatorContext {
+        let mut ctx = OperatorContext::new(client);
+        let mut signer = crate::test_utils::signer_secret();
+        signer.metadata.name = Some(TRUSTEE_AS_SECRET.into());
+        signer.metadata.namespace = Some(ctx.client.default_namespace().into());
+        ctx.secret_store = store_with(vec![signer]);
+        ctx
+    }
+
     use super::*;
     use crate::test_utils::{dummy_deployment, store_with, with_related_images};
     use trusted_cluster_operator_test_utils::mock_client::*;
@@ -885,8 +911,7 @@ mod tests {
             observed_generation: None,
         };
 
-        // generate_trustee_data does get_opt (GET, 404) then create (POST).
-        // Remaining installs are POSTs. Final call is a status PATCH.
+        // A cached signer makes the trustee-data ConfigMap the first API request.
         let clos = async |req: Request<Body>, ctr| {
             if ctr == 0 && req.method() == Method::GET {
                 // get_opt for trustee-data ConfigMap: not found on fresh install
@@ -941,9 +966,9 @@ mod tests {
             observed_operator_version: None,
         });
         count_check!(10, clos, |client| {
+            let ctx = context_with_signer(client);
             with_related_images(async {
-                let result =
-                    reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;
+                let result = reconcile(Arc::new(cluster), Arc::new(ctx)).await;
                 assert_eq!(result.unwrap(), LONG_REQUEUE);
             })
             .await;
@@ -1150,12 +1175,17 @@ mod tests {
                 let depl = dummy_deployment(TRUSTEE_DEPLOYMENT);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
+            // With an empty cache, fetch the signer before updating Trustee.
+            (3, &Method::GET) => {
+                assert!(req.uri().path().ends_with(TRUSTEE_AS_SECRET));
+                Ok(serde_json::to_string(&crate::test_utils::signer_secret()).unwrap())
+            }
             // generate_trustee_data: ConfigMap already exists
-            (3, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
+            (4, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
             // generate_trustee_data: patch ConfigMap -- fail
-            (4, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            (5, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
             // Final Upgrade=Failed status patch
-            (5, &Method::PATCH) => {
+            (6, &Method::PATCH) => {
                 let body = get_body_string(req).await;
                 assert!(
                     body.contains(UPGRADE_FAILED),
@@ -1170,7 +1200,7 @@ mod tests {
             _ => panic!("unexpected API interaction: {req:?}, counter {ctr}"),
         };
 
-        count_check!(6, clos, |client| {
+        count_check!(7, clos, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
                 conditions: Some(vec![installed]),

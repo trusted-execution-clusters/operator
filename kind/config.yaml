@@ -14,8 +14,6 @@ nodes:
   extraPortMappings:
   - containerPort: 31000
     hostPort: 8080
-  - containerPort: 31001
-    hostPort: 8000
   - containerPort: 31002
     hostPort: 8001
   extraMounts:

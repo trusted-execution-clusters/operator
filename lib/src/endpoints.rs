@@ -18,3 +18,7 @@ pub const ATTESTATION_KEY_REGISTER_APP_LABEL: &str = "attestation-key-register";
 
 pub const REGISTER_SERVER_RESOURCE: &str = "ignition-clevis-pin-trustee";
 pub const ATTESTATION_KEY_REGISTER_RESOURCE: &str = "register-ak";
+
+pub fn register_server_dns_name(namespace: &str) -> String {
+    format!("{REGISTER_SERVER_SERVICE}.{namespace}.svc.cluster.local")
+}

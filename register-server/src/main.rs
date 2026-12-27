@@ -3,9 +3,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{anyhow, Context};
+use anyhow::Context;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Json};
 use axum::{
     http::StatusCode,
@@ -77,9 +77,6 @@ struct Args {
 struct AppState {
     client: Client,
     recorder: Recorder,
-    /// "http" or "https": the scheme the node used to reach us, used to build
-    /// the bind URL and decide whether the node needs our CA.
-    scheme: &'static str,
 }
 
 /// Information about endpoints for clevis configuration
@@ -105,8 +102,9 @@ async fn get_ca(client: Client, secret_name: &str) -> anyhow::Result<String> {
 }
 
 impl EndpointInfo {
-    async fn create(client: Client) -> anyhow::Result<Self> {
+    async fn create(client: Client) -> anyhow::Result<(Self, OwnerReference)> {
         let cluster = get_trusted_execution_cluster(client.clone()).await?;
+        let owner = generate_owner_reference(&cluster)?;
         let name = cluster.metadata.name.as_deref().unwrap_or("<no name>");
         let trustee_addr = cluster.spec.public_trustee_addr.context(format!(
             "TrustedExecutionCluster {name} did not specify a public Trustee address. \
@@ -123,20 +121,21 @@ impl EndpointInfo {
             None => None,
         };
 
-        Ok(EndpointInfo {
+        let info = EndpointInfo {
             trustee_addr,
             trustee_ca_cert,
             ak_registration_addr: cluster.spec.public_attestation_key_register_addr,
             ak_registration_ca_cert,
-        })
+        };
+        Ok((info, owner))
     }
 }
 
-fn generate_bind_file(id: &str, rs_url: &str, ca_cert: Option<&str>) -> File {
+fn generate_bind_file(id: &str, trustee: &ClevisServer) -> File {
     let script = GET_PROVIDERID_SCRIPT
         .replace("<YOUR_UUID>", id)
-        .replace("<YOUR_BIND_SERVER_URL>", rs_url)
-        .replace("<YOUR_CA_CERT>", ca_cert.unwrap_or(""));
+        .replace("<YOUR_TRUSTEE_URL>", &trustee.url.replace('\'', "'\\''"))
+        .replace("<YOUR_CA_CERT>", &trustee.cert);
     let mut file = File::new("/usr/local/bin/get-providerid.sh".to_string());
     file.mode = Some(0o755);
     file.overwrite = Some(true);
@@ -147,12 +146,7 @@ fn generate_bind_file(id: &str, rs_url: &str, ca_cert: Option<&str>) -> File {
     file
 }
 
-fn generate_ignition(
-    id: &str,
-    endpoint_info: &EndpointInfo,
-    rs_url: &str,
-    rs_ca_cert: Option<&str>,
-) -> IgnitionConfig {
+fn generate_ignition(id: &str, endpoint_info: &EndpointInfo) -> IgnitionConfig {
     let ak_addr = endpoint_info.ak_registration_addr.as_deref();
     let attestation_key = ak_addr.map(|url| {
         let (ak_reg_scheme, ak_reg_cert) = match &endpoint_info.ak_registration_ca_cert {
@@ -173,11 +167,13 @@ fn generate_ignition(
         None => ("http", String::new()),
     };
 
+    let trustee = ClevisServer {
+        url: format!("{trustee_scheme}://{}", endpoint_info.trustee_addr),
+        cert: trustee_cert,
+    };
+    let bind_file = generate_bind_file(id, &trustee);
     let clevis_conf = ClevisConfig {
-        servers: vec![ClevisServer {
-            url: format!("{trustee_scheme}://{}", endpoint_info.trustee_addr),
-            cert: trustee_cert,
-        }],
+        servers: vec![trustee],
         path: format!("default/{id}/root"),
         // TODO retry forever once we don't need a debugging shell
         num_retries: Some(NumRetries::Finite(RETRIES)),
@@ -221,7 +217,7 @@ fn generate_ignition(
 
     IgnitionConfig {
         storage: Some(Storage {
-            files: Some(vec![generate_bind_file(id, rs_url, rs_ca_cert)]),
+            files: Some(vec![bind_file]),
             filesystems: Some(vec![fs]),
             luks: Some(vec![luks]),
             ..Default::default()
@@ -233,11 +229,10 @@ fn generate_ignition(
     }
 }
 
-async fn register_handler(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn register_handler(State(state): State<AppState>) -> impl IntoResponse {
     let id = Uuid::new_v4().to_string();
     let kube_client = state.client;
     let recorder = state.recorder;
-    let scheme = state.scheme;
     let internal_error = |e: anyhow::Error| {
         let code = StatusCode::INTERNAL_SERVER_ERROR;
         error!("{e:?}");
@@ -248,18 +243,16 @@ async fn register_handler(State(state): State<AppState>, headers: HeaderMap) -> 
         (code, Json(msg))
     };
 
-    // Get the TrustedExecutionCluster to use as owner reference for the Machine
-    let cluster = match get_trusted_execution_cluster(kube_client.clone()).await {
-        Ok(c) => c,
-        Err(e) => return internal_error(e.context("Failed to get TrustedExecutionCluster")),
+    let (endpoint_info, owner_reference) = match EndpointInfo::create(kube_client.clone()).await {
+        Ok(info) => info,
+        Err(e) => return internal_error(e.context("Failed to get endpoint info")),
+    };
+    let ignition_json = match serde_json::to_value(generate_ignition(&id, &endpoint_info)) {
+        Ok(json) => json,
+        Err(e) => return internal_error(e.into()),
     };
 
-    let owner_reference = match generate_owner_reference(&cluster) {
-        Ok(o) => o,
-        Err(e) => return internal_error(e.context("Failed to generate owner reference")),
-    };
-
-    match create_machine(kube_client.clone(), &id, owner_reference).await {
+    match create_machine(kube_client, &id, owner_reference).await {
         Ok(machine) => {
             let machine_ref: ObjectReference = machine.object_ref(&());
             info!("Machine created successfully: machine-{id}");
@@ -276,42 +269,6 @@ async fn register_handler(State(state): State<AppState>, headers: HeaderMap) -> 
         }
         Err(e) => return internal_error(e.context("Failed to create machine")),
     }
-    let endpoint_info = match EndpointInfo::create(kube_client.clone()).await {
-        Ok(info) => info,
-        Err(e) => return internal_error(e.context("Failed to get endpoint info")),
-    };
-
-    // Over HTTPS, the node needs our CA to verify the bind request's TLS cert.
-    let rs_ca_cert = match scheme {
-        "https" => match &cluster.spec.register_server_secret {
-            Some(name) => match get_ca(kube_client, name).await {
-                Ok(ca) => Some(ca),
-                Err(e) => return internal_error(e.context("Failed to get register-server CA")),
-            },
-            None => {
-                let e = anyhow!(
-                    "scheme is https but the TrustedExecutionCluster has no \
-                     registerServerSecret, so the node cannot be given a CA to verify \
-                     the bind endpoint"
-                );
-                return internal_error(e);
-            }
-        },
-        _ => None,
-    };
-
-    // Reach the bind endpoint at the same address the node just used to reach us.
-    let rs_url = match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
-        Some(host) => format!("{scheme}://{host}/{BIND_RESOURCE}"),
-        None => return internal_error(anyhow::anyhow!("Request is missing a Host header")),
-    };
-
-    let ignition_config = generate_ignition(&id, &endpoint_info, &rs_url, rs_ca_cert.as_deref());
-    let ignition_json = match serde_json::to_value(&ignition_config) {
-        Ok(json) => json,
-        Err(e) => return internal_error(e.into()),
-    };
-
     (StatusCode::OK, Json(ignition_json))
 }
 
@@ -324,10 +281,11 @@ struct BindRequest {
 }
 
 /// Patch the Machine named after the reported UUID with its providerID.
-async fn bind_handler(
-    State(AppState { client, .. }): State<AppState>,
-    Json(req): Json<BindRequest>,
-) -> impl IntoResponse {
+async fn bind_handler(State(AppState { client, .. }): State<AppState>, body: Bytes) -> StatusCode {
+    // The KBS proxy forwards the body without the Content-Type header.
+    let Ok(req) = serde_json::from_slice::<BindRequest>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
     let machine_name = format!("machine-{}", req.uuid);
     info!(
         "Received bind request for {machine_name}: providerID={}",
@@ -391,15 +349,9 @@ async fn main() {
         controller: "register-server".into(),
         instance: std::env::var("CONTROLLER_POD_NAME").ok(),
     };
-    let scheme = if args.cert_path.is_some() && args.key_path.is_some() {
-        "https"
-    } else {
-        "http"
-    };
     let state = AppState {
         recorder: Recorder::new(client.clone(), reporter),
         client,
-        scheme,
     };
     let bind_endpoint = format!("/{BIND_RESOURCE}");
     let app = Router::new()
@@ -423,11 +375,14 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_machine, generate_ignition, EndpointInfo, Machine};
+    use super::{bind_handler, create_machine, generate_ignition, AppState, EndpointInfo, Machine};
+    use axum::{body::Bytes, extract::State};
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
     use http::{Method, Request, StatusCode};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
     use kube::api::ObjectList;
     use kube::api::ObjectMeta;
+    use kube::runtime::events::{Recorder, Reporter};
     use trusted_cluster_operator_lib::MachineSpec;
     use trusted_cluster_operator_lib::TrustedExecutionCluster;
     use trusted_cluster_operator_test_utils::mock_client::*;
@@ -441,11 +396,81 @@ mod tests {
         }
     }
 
+    fn app_state(client: kube::Client) -> AppState {
+        let reporter = Reporter {
+            controller: "register-server".into(),
+            instance: None,
+        };
+        AppState {
+            recorder: Recorder::new(client.clone(), reporter),
+            client,
+        }
+    }
+
+    fn dummy_endpoints() -> EndpointInfo {
+        EndpointInfo {
+            trustee_addr: "trustee.example:8080".into(),
+            trustee_ca_cert: Some("trustee-ca".into()),
+            ak_registration_addr: None,
+            ak_registration_ca_cert: None,
+        }
+    }
+
+    #[test]
+    fn bind_script_uses_trustee_endpoint_and_ca() {
+        let config = generate_ignition("test-id", &dummy_endpoints());
+        let files = config.storage.unwrap().files.unwrap();
+        let source = files[0].contents.as_ref().unwrap().source.as_ref().unwrap();
+        let bytes = BASE64_STANDARD
+            .decode(source.strip_prefix("data:;base64,").unwrap())
+            .unwrap();
+        let script = String::from_utf8(bytes).unwrap();
+        assert!(script.contains("TRUSTEE_URL='https://trustee.example:8080'"));
+        assert!(script.contains("CA_CERT='trustee-ca'"));
+        assert!(script.contains("$TRUSTEE_URL/kbs/v0/proxy/registration/bind"));
+    }
+
+    #[tokio::test]
+    async fn bind_accepts_json_without_content_type() {
+        let clos = async |req: Request<kube::client::Body>, _| {
+            assert_eq!(req.method(), Method::PATCH);
+            assert!(req
+                .uri()
+                .path()
+                .ends_with("/machine-12345678-1234-4234-8234-123456789abc"));
+            let patch: serde_json::Value =
+                serde_json::from_str(&get_body_string(req).await).unwrap();
+            assert_eq!(patch["spec"]["providerID"], "azure:///vm");
+            Ok(serde_json::to_string(&dummy_machine()).unwrap())
+        };
+        count_check!(1, clos, |client| {
+            let body = Bytes::from_static(
+                br#"{"uuid":"12345678-1234-4234-8234-123456789abc","providerID":"azure:///vm"}"#,
+            );
+            assert_eq!(
+                bind_handler(State(app_state(client)), body).await,
+                StatusCode::OK
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_invalid_json_before_patching() {
+        let clos = async |_, _| panic!("unexpected API request");
+        count_check!(0, clos, |client| {
+            let body = Bytes::from_static(b"invalid");
+            assert_eq!(
+                bind_handler(State(app_state(client)), body).await,
+                StatusCode::BAD_REQUEST
+            );
+        });
+    }
+
     #[tokio::test]
     async fn test_create_endpoint() {
         let clos = async |_, _| Ok(serde_json::to_string(&dummy_clusters()).unwrap());
         count_check!(1, clos, |client| {
-            let endpoint_info = EndpointInfo::create(client).await.unwrap();
+            let (endpoint_info, _) = EndpointInfo::create(client).await.unwrap();
             assert_eq!(endpoint_info.trustee_addr, "::".to_string());
             assert_eq!(endpoint_info.ak_registration_addr, Some("::".to_string()));
         });
@@ -508,7 +533,7 @@ mod tests {
 
     #[test]
     fn test_generate_ignition_root_labels_are_distinct() {
-        let config = generate_ignition("test-id", &dummy_endpoint_info(), "rs.test:8080", None);
+        let config = generate_ignition("test-id", &dummy_endpoint_info());
         let storage = config.storage.expect("ignition declares storage");
         let filesystems = storage.filesystems.expect("ignition declares a filesystem");
         let luks_devices = storage.luks.expect("ignition declares a LUKS device");

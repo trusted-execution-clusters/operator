@@ -10,7 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
+use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector;
@@ -88,6 +89,15 @@ async fn reconcile(
     if ctx.tec_store.state().len() > 1 {
         return Ok(handle_non_unique(&state, &ctx, &mut conditions).await?);
     }
+
+    // Restrict ingress before deploying register-server and on existing installations.
+    register_server::reconcile_registration_network(
+        ctx.client.clone(),
+        generate_owner_reference(cluster.as_ref())?,
+        cluster.spec.register_server_port,
+    )
+    .await
+    .context("Failed to reconcile registration server networking")?;
 
     if let Some(action) = handle_upgrade(&state, &ctx, &cluster, &mut conditions).await? {
         return Ok(action);
@@ -407,20 +417,22 @@ async fn converge_trustee(
     };
     let desired_image = get_env(RELATED_IMAGE_TRUSTEE)?;
 
-    // Current image of the trustee deployment.
-    let live_image = trustee_depl
-        .spec
-        .as_ref()
-        .and_then(|s| s.template.spec.as_ref())
+    let template = trustee_depl.spec.as_ref().map(|s| &s.template);
+    let live_image = template
+        .and_then(|t| t.spec.as_ref())
         .and_then(|ps| ps.containers.first())
         .and_then(|c| c.image.as_deref());
+    let endpoint = trustee::registration_endpoint(client.default_namespace(), &cluster.spec);
+    let live_endpoint = template
+        .and_then(|t| t.metadata.as_ref())
+        .and_then(|m| m.annotations.as_ref())
+        .and_then(|a| a.get(trustee::REGISTRATION_ENDPOINT_ANNOTATION));
 
-    // If the image is already at the desired version, no need to update.
-    if live_image == Some(desired_image.as_str()) {
-        info!("Trustee image already at desired version, re-syncing API state");
+    if live_image == Some(desired_image.as_str()) && live_endpoint == Some(&endpoint) {
+        info!("Trustee Deployment already up to date, re-syncing API state");
     } else {
         info!(
-            "Trustee image drift detected: live={} desired={desired_image}",
+            "Updating Trustee Deployment: live={} desired={desired_image}, registration endpoint={endpoint}",
             live_image.unwrap_or("<none>")
         );
 
@@ -432,12 +444,11 @@ async fn converge_trustee(
             .context("Failed to converge Trustee configuration")?;
 
         let owner_reference = generate_owner_reference(cluster)?;
-        let trustee_secret = &cluster.spec.trustee_secret;
         trustee::apply_kbs_deployment(
             client.clone(),
             owner_reference,
             &desired_image,
-            trustee_secret,
+            &cluster.spec,
         )
         .await
         .context("Failed to apply Trustee Deployment")?;
@@ -545,11 +556,10 @@ async fn install_trustee_configuration(
 ) -> Result<()> {
     let owner_reference = generate_owner_reference(cluster)?;
 
-    let trustee_secret = &cluster.spec.trustee_secret;
     install_trustee_resources(client.clone(), cluster, &owner_reference).await?;
 
     let trustee_image = get_env(RELATED_IMAGE_TRUSTEE)?;
-    trustee::generate_kbs_deployment(client, owner_reference, &trustee_image, trustee_secret)
+    trustee::generate_kbs_deployment(client, owner_reference, &trustee_image, &cluster.spec)
         .await
         .context("Failed to create the KBS deployment")?;
     info!("Generated the KBS deployment");
@@ -566,8 +576,7 @@ async fn install_trustee_resources(
     cluster: &TrustedExecutionCluster,
     owner_reference: &OwnerReference,
 ) -> Result<()> {
-    let trustee_secret = &cluster.spec.trustee_secret;
-    trustee::generate_trustee_data(client.clone(), owner_reference.clone(), trustee_secret)
+    trustee::generate_trustee_data(client.clone(), owner_reference.clone(), &cluster.spec)
         .await
         .context("Failed to create the KBS configuration configmap")?;
     info!("Generated configmap for the KBS configuration");
@@ -590,20 +599,14 @@ async fn install_register_server(client: Client, cluster: &TrustedExecutionClust
 
     let register_server_image = get_env(RELATED_IMAGE_REGISTRATION_SERVER)?;
     register_server::create_register_server_deployment(
-        client.clone(),
-        owner_reference.clone(),
+        client,
+        owner_reference,
         &register_server_image,
         &cluster.spec.register_server_secret,
     )
     .await
     .context("Failed to create register server deployment")?;
     info!("Register server deployment created/updated successfully");
-
-    let port = cluster.spec.register_server_port;
-    register_server::create_register_server_service(client.clone(), owner_reference, port)
-        .await
-        .context("Failed to create register server service")?;
-    info!("Register server service created/updated successfully");
 
     Ok(())
 }
@@ -734,7 +737,13 @@ async fn main() -> Result<()> {
     #[cfg(feature = "openshift")]
     openshift_images::launch_rv_mc_controller(ctx.clone()).await;
 
+    let policies = Api::<NetworkPolicy>::default_namespaced(kube_client.clone());
+    let services = Api::<Service>::default_namespaced(kube_client);
+    let registration =
+        watcher::Config::default().fields(&format!("metadata.name={REGISTER_SERVER_SERVICE}"));
     Controller::new(cl, watcher::Config::default())
+        .owns(policies, registration.clone())
+        .owns(services, registration)
         .run(reconcile, controller_error_policy, ctx)
         .for_each(controller_info)
         .await;
@@ -746,7 +755,6 @@ async fn main() -> Result<()> {
 mod tests {
     use http::{Method, Request, StatusCode};
     use k8s_openapi::api::apps::v1::Deployment;
-    use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
     use k8s_openapi::{apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp};
     use kube::api::ObjectList;
     use kube::client::Body;
@@ -870,6 +878,20 @@ mod tests {
         });
     }
 
+    async fn registration_network_patch(
+        req: Request<Body>,
+        ctr: u32,
+    ) -> Result<String, StatusCode> {
+        assert_eq!(req.method(), Method::PATCH);
+        let path = req.uri().path();
+        if ctr == 0 {
+            assert!(path.ends_with("/networkpolicies/register-server"));
+        } else {
+            assert!(path.ends_with("/services/register-server"));
+        }
+        Ok(get_body_string(req).await)
+    }
+
     // Tests the update of our upsert functionality, preserving foreign conditions, and updating operator's owned condition.
     // End to end unit test of the reconcile function, to ensure that new conditions are inserted and existing conditions are updated, without overwriting foreign conditions and creating conditions from scratch.
     #[tokio::test]
@@ -888,27 +910,25 @@ mod tests {
         // generate_trustee_data does get_opt (GET, 404) then create (POST).
         // Remaining installs are POSTs. Final call is a status PATCH.
         let clos = async |req: Request<Body>, ctr| {
-            if ctr == 0 && req.method() == Method::GET {
+            if ctr < 2 {
+                registration_network_patch(req, ctr).await
+            } else if ctr == 2 && req.method() == Method::GET {
                 // get_opt for trustee-data ConfigMap: not found on fresh install
                 Err(StatusCode::NOT_FOUND)
-            } else if (1..=8).contains(&ctr) && req.method() == Method::POST {
+            } else if (3..=9).contains(&ctr) && req.method() == Method::POST {
                 use serde_json::to_string;
                 let resp = match ctr {
-                    // install_trustee_configuration
-                    1 => to_string(&ConfigMap::default()), // trustee-data
-                    2 => to_string(&Secret::default()),    // trustee-auth
-                    3 => to_string(&Service::default()),   // kbs-service
-                    4 => to_string(&Deployment::default()), // trustee-deployment
-                    // install_register_server
-                    5 => to_string(&Deployment::default()),
-                    6 => to_string(&Service::default()),
-                    // install_attestation_key_register
-                    7 => to_string(&Deployment::default()),
-                    8 => to_string(&Service::default()),
+                    3 => to_string(&ConfigMap::default()),  // trustee-data
+                    4 => to_string(&Secret::default()),     // trustee-auth
+                    5 => to_string(&Service::default()),    // kbs-service
+                    6 => to_string(&Deployment::default()), // trustee-deployment
+                    7 => to_string(&Deployment::default()), // register-server
+                    8 => to_string(&Deployment::default()), // attestation-key-register
+                    9 => to_string(&Service::default()),
                     _ => unreachable!("unexpected counter {ctr}"),
                 };
                 Ok(resp.unwrap())
-            } else if ctr == 9 && req.method() == Method::PATCH {
+            } else if ctr == 10 && req.method() == Method::PATCH {
                 let body = req.into_body().collect_bytes().await.unwrap().to_vec();
                 let body = String::from_utf8_lossy(&body);
                 assert!(body.contains("ForeignCondition"),);
@@ -940,7 +960,7 @@ mod tests {
             conditions: Some(vec![pre_existing_installed, foreign_condition]),
             observed_operator_version: None,
         });
-        count_check!(10, clos, |client| {
+        count_check!(11, clos, |client| {
             with_related_images(async {
                 let result =
                     reconcile(Arc::new(cluster), Arc::new(OperatorContext::new(client))).await;
@@ -1005,7 +1025,7 @@ mod tests {
         });
     }
 
-    // Tests no API calls when the installed condition is set to True, and trustee address is updated.
+    // An installed cluster still reconciles the private Service and NetworkPolicy.
     #[tokio::test]
     async fn test_reconcile_installed_same_version_returns_long_requeue() {
         let installed = Condition {
@@ -1026,9 +1046,7 @@ mod tests {
             observed_generation: None,
         };
 
-        let clos = async |req: Request<Body>, _| panic!("unexpected API call: {req:?}");
-
-        count_check!(0, clos, |client| {
+        count_check!(2, registration_network_patch, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
                 conditions: Some(vec![installed, trustee_addr_set]),
@@ -1042,7 +1060,10 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile_installed_same_version_patches_new_trustee_address() {
         const RESOURCE_VERSION: &str = "42";
-        let clos = async |req: Request<Body>, _| {
+        let clos = async |req: Request<Body>, ctr| {
+            if ctr < 2 {
+                return registration_network_patch(req, ctr).await;
+            }
             assert_eq!(req.method(), Method::PATCH);
             let patch: serde_json::Value =
                 serde_json::from_str(&get_body_string(req).await).unwrap();
@@ -1066,7 +1087,7 @@ mod tests {
             Ok(serde_json::to_string(&dummy_cluster()).unwrap())
         };
 
-        count_check!(1, clos, |client| {
+        count_check!(3, clos, |client| {
             // The address was added to the spec after the generation-1 installation.
             let mut cluster = dummy_cluster();
             cluster.metadata.generation = Some(2);
@@ -1096,18 +1117,19 @@ mod tests {
         };
 
         let clos = async |req: Request<Body>, ctr| match (ctr, req.method()) {
+            (0..=1, _) => registration_network_patch(req, ctr).await,
             // has_failed pre-check: get live cluster (no Upgrade=Failed, so proceed)
-            (0, &Method::GET) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
+            (2, &Method::GET) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // Upgrade Upgrade=InProgress status patch
-            (1, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
+            (3, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // converge_trustee: get_opt Deployment (not found = no Trustee to upgrade)
-            (2, &Method::GET) => Err(StatusCode::NOT_FOUND),
-            // converge_related_images: get_opt register-server (not found)
-            (3, &Method::GET) => Err(StatusCode::NOT_FOUND),
-            // converge_related_images: get_opt ak-register (not found)
             (4, &Method::GET) => Err(StatusCode::NOT_FOUND),
+            // converge_related_images: get_opt register-server (not found)
+            (5, &Method::GET) => Err(StatusCode::NOT_FOUND),
+            // converge_related_images: get_opt ak-register (not found)
+            (6, &Method::GET) => Err(StatusCode::NOT_FOUND),
             // Final upgrade complete status patch
-            (5, &Method::PATCH) => {
+            (7, &Method::PATCH) => {
                 // Nothing to upgrade, so Upgrade=Complete status patch.
                 let body = get_body_string(req).await;
                 assert!(body.contains(UPGRADE_COMPLETE));
@@ -1117,7 +1139,7 @@ mod tests {
             _ => panic!("unexpected API interaction: {req:?}, counter {ctr}"),
         };
 
-        count_check!(6, clos, |client| {
+        count_check!(8, clos, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
                 conditions: Some(vec![installed]),
@@ -1141,21 +1163,22 @@ mod tests {
         };
 
         let clos = async |req: Request<Body>, ctr| match (ctr, req.method()) {
+            (0..=1, _) => registration_network_patch(req, ctr).await,
             // has_failed pre-check: get live cluster (no Upgrade=Failed, so proceed)
-            (0, &Method::GET) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
+            (2, &Method::GET) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // Upgrade InProgress status patch
-            (1, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
+            (3, &Method::PATCH) => Ok(serde_json::to_string(&dummy_cluster()).unwrap()),
             // converge_trustee: get_opt Deployment -- found with old image
-            (2, &Method::GET) => {
+            (4, &Method::GET) => {
                 let depl = dummy_deployment(TRUSTEE_DEPLOYMENT);
                 Ok(serde_json::to_string(&depl).unwrap())
             }
             // generate_trustee_data: ConfigMap already exists
-            (3, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
+            (5, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
             // generate_trustee_data: patch ConfigMap -- fail
-            (4, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            (6, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
             // Final Upgrade=Failed status patch
-            (5, &Method::PATCH) => {
+            (7, &Method::PATCH) => {
                 let body = get_body_string(req).await;
                 assert!(
                     body.contains(UPGRADE_FAILED),
@@ -1170,7 +1193,7 @@ mod tests {
             _ => panic!("unexpected API interaction: {req:?}, counter {ctr}"),
         };
 
-        count_check!(6, clos, |client| {
+        count_check!(8, clos, |client| {
             let mut cluster = dummy_cluster();
             cluster.status = Some(TrustedExecutionClusterStatus {
                 conditions: Some(vec![installed]),

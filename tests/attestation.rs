@@ -73,6 +73,7 @@ async fn test_attestation() -> anyhow::Result<()> {
     att_ctx.verify_encrypted_root().await.context(ctx)?;
 
     test_ctx.info("Attestation successful: encrypted root device verified");
+    test_ctx.verify_registration_isolation().await?;
     att_ctx.cleanup().await?;
     test_ctx.cleanup().await?;
     Ok(())

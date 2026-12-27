@@ -39,10 +39,16 @@ use operator::{ControllerError, OperatorContext, TLS_DIR, controller_error_polic
 use operator::{controller_info, create_or_info_if_exists, read_certificate};
 use trusted_cluster_operator_lib::conditions::COMMITTED_CONDITION;
 use trusted_cluster_operator_lib::reference_values::status_to_tpm_events;
-use trusted_cluster_operator_lib::{ApprovedImage, ApprovedImageStatusPcrs, endpoints::*};
+use trusted_cluster_operator_lib::{
+    ApprovedImage, ApprovedImageStatusPcrs, TrustedExecutionClusterSpec, endpoints::*,
+};
 
 const TRUSTEE_DATA_DIR: &str = "/etc/kbs";
 const KBS_CONFIG_FILE: &str = "kbs-config.toml";
+const REGISTER_SERVER_CA_PATH: &str = "/etc/ssl/certs/register-server-ca.pem";
+
+pub(crate) const REGISTRATION_ENDPOINT_ANNOTATION: &str =
+    "trusted-execution-clusters.io/registration-endpoint";
 
 pub(crate) const TRUSTEE_DATA_MAP: &str = "trustee-data";
 const TRUSTEE_AUTH_SECRET: &str = "trustee-auth";
@@ -491,9 +497,21 @@ pub async fn generate_trustee_auth_keys_secret(
     create_or_info_if_exists(client, &secret).await
 }
 
-fn generate_kbs_config(has_certificate: bool) -> Result<String> {
-    let kbs_config_template = include_str!("kbs-config.toml");
-    let mut config: toml::Table = toml::from_str(kbs_config_template)?;
+pub(crate) fn registration_endpoint(namespace: &str, spec: &TrustedExecutionClusterSpec) -> String {
+    let scheme = if spec.register_server_secret.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let port = spec.register_server_port.unwrap_or(REGISTER_SERVER_PORT);
+    let host = register_server_dns_name(namespace);
+    format!("{scheme}://{host}:{port}")
+}
+
+fn generate_kbs_config(has_certificate: bool, registration_endpoint: &str) -> Result<String> {
+    let template =
+        include_str!("kbs-config.toml").replace("<REGISTER_SERVER_URL>", registration_endpoint);
+    let mut config: toml::Table = toml::from_str(&template)?;
 
     let section_err = "kbs-config.toml missing http_server section";
     let http_section = config.get_mut("http_server").context(section_err)?;
@@ -518,10 +536,13 @@ fn generate_kbs_config(has_certificate: bool) -> Result<String> {
 pub async fn generate_trustee_data(
     client: Client,
     owner_reference: OwnerReference,
-    secret: &Option<String>,
+    spec: &TrustedExecutionClusterSpec,
 ) -> Result<()> {
-    let has_certificate = read_certificate(client.clone(), secret).await?.is_some();
-    let kbs_config = generate_kbs_config(has_certificate)?;
+    let has_certificate = read_certificate(client.clone(), &spec.trustee_secret, TLS_DIR, None)
+        .await?
+        .is_some();
+    let endpoint = registration_endpoint(client.default_namespace(), spec);
+    let kbs_config = generate_kbs_config(has_certificate, &endpoint)?;
 
     let data = BTreeMap::from([("kbs-config.toml".to_string(), kbs_config)]);
 
@@ -621,7 +642,7 @@ fn generate_kbs_volume_templates() -> [(&'static str, &'static str, Volume); 3] 
     ]
 }
 
-fn generate_kbs_pod_spec(image: &str, tls_volumes: Option<(Volume, VolumeMount)>) -> PodSpec {
+fn generate_kbs_pod_spec(image: &str, tls_volumes: Vec<(Volume, VolumeMount)>) -> PodSpec {
     let volume_templates = generate_kbs_volume_templates();
     let mut volumes: Vec<Volume> = volume_templates
         .iter()
@@ -640,7 +661,7 @@ fn generate_kbs_pod_spec(image: &str, tls_volumes: Option<(Volume, VolumeMount)>
         })
         .collect();
 
-    if let Some((volume, volume_mount)) = tls_volumes {
+    for (volume, volume_mount) in tls_volumes {
         volumes.push(volume);
         volume_mounts.push(volume_mount);
     }
@@ -675,14 +696,25 @@ async fn build_kbs_deployment(
     client: Client,
     owner_reference: OwnerReference,
     image: &str,
-    secret: &Option<String>,
+    spec: &TrustedExecutionClusterSpec,
 ) -> Result<Deployment> {
     let selector = Some(BTreeMap::from([(
         "app".to_string(),
         TRUSTEE_APP_LABEL.to_string(),
     )]));
-    let tls_volumes = read_certificate(client, secret).await?;
-    let pod_spec = generate_kbs_pod_spec(image, tls_volumes);
+    let endpoint = registration_endpoint(client.default_namespace(), spec);
+    let serving_tls = read_certificate(client.clone(), &spec.trustee_secret, TLS_DIR, None).await?;
+    let registration_ca = read_certificate(
+        client,
+        &spec.register_server_secret,
+        REGISTER_SERVER_CA_PATH,
+        Some("ca.crt"),
+    )
+    .await?;
+    let pod_spec = generate_kbs_pod_spec(
+        image,
+        serving_tls.into_iter().chain(registration_ca).collect(),
+    );
 
     Ok(Deployment {
         metadata: ObjectMeta {
@@ -708,6 +740,11 @@ async fn build_kbs_deployment(
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: selector,
+                    // KBS reads its ConfigMap at startup. Roll the pod when its upstream changes.
+                    annotations: Some(BTreeMap::from([(
+                        REGISTRATION_ENDPOINT_ANNOTATION.to_string(),
+                        endpoint,
+                    )])),
                     ..Default::default()
                 }),
                 spec: Some(pod_spec),
@@ -723,9 +760,9 @@ pub async fn generate_kbs_deployment(
     client: Client,
     owner_reference: OwnerReference,
     image: &str,
-    secret: &Option<String>,
+    spec: &TrustedExecutionClusterSpec,
 ) -> Result<()> {
-    let deployment = build_kbs_deployment(client.clone(), owner_reference, image, secret).await?;
+    let deployment = build_kbs_deployment(client.clone(), owner_reference, image, spec).await?;
     create_or_info_if_exists(client, &deployment).await
 }
 
@@ -735,9 +772,9 @@ pub async fn apply_kbs_deployment(
     client: Client,
     owner_reference: OwnerReference,
     image: &str,
-    secret: &Option<String>,
+    spec: &TrustedExecutionClusterSpec,
 ) -> Result<()> {
-    let deployment = build_kbs_deployment(client.clone(), owner_reference, image, secret).await?;
+    let deployment = build_kbs_deployment(client.clone(), owner_reference, image, spec).await?;
     let deployments: Api<Deployment> = Api::default_namespaced(client);
     deployments
         .patch(
@@ -976,7 +1013,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_trustee_data_success() {
-        let clos = |client| generate_trustee_data(client, Default::default(), &None);
+        let spec = dummy_cluster().spec;
+        let clos = |client| generate_trustee_data(client, Default::default(), &spec);
         let server = async |req: Request<_>, ctr| match (ctr, req.method()) {
             (0, &Method::GET) => Err(StatusCode::NOT_FOUND),
             (1, &Method::POST) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
@@ -987,9 +1025,44 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_registration_upstream_uses_service_tls_and_port() {
+        let mut spec = dummy_cluster().spec;
+        for (secret, port, trustee_tls, endpoint) in [
+            (
+                None,
+                None,
+                true,
+                "http://register-server.test-ns.svc.cluster.local:8000",
+            ),
+            (
+                Some("reg-tls"),
+                Some(8443),
+                false,
+                "https://register-server.test-ns.svc.cluster.local:8443",
+            ),
+        ] {
+            spec.register_server_secret = secret.map(str::to_owned);
+            spec.register_server_port = port;
+            let origin = registration_endpoint("test-ns", &spec);
+            let config = generate_kbs_config(trustee_tls, &origin).unwrap();
+            let config: toml::Table = toml::from_str(&config).unwrap();
+            let proxy = config["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|plugin| plugin["name"].as_str() == Some("proxy"))
+                .unwrap();
+            let registration = &proxy["upstreams"][0];
+            assert_eq!(registration["name"].as_str(), Some("registration"));
+            assert_eq!(registration["endpoint"].as_str(), Some(endpoint));
+        }
+    }
+
     #[tokio::test]
     async fn test_generate_trustee_data_already_exists() {
-        let clos = |client| generate_trustee_data(client, Default::default(), &None);
+        let spec = dummy_cluster().spec;
+        let clos = |client| generate_trustee_data(client, Default::default(), &spec);
         let server = async |req: Request<_>, ctr| match (ctr, req.method()) {
             (0, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
             (1, &Method::PATCH) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
@@ -1002,7 +1075,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_trustee_data_error() {
-        let clos = |client| generate_trustee_data(client, Default::default(), &None);
+        let spec = dummy_cluster().spec;
+        let clos = |client| generate_trustee_data(client, Default::default(), &spec);
         let server = async |req: Request<_>, ctr| match (ctr, req.method()) {
             (0, &Method::GET) => Ok(serde_json::to_string(&ConfigMap::default()).unwrap()),
             (1, &Method::PATCH) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1027,13 +1101,80 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_kbs_depl_success() {
-        let clos = |client| generate_kbs_deployment(client, Default::default(), "image", &None);
+        let spec = dummy_cluster().spec;
+        let clos = |client| generate_kbs_deployment(client, Default::default(), "image", &spec);
         test_create_success::<_, _, Deployment>(clos).await;
     }
 
     #[tokio::test]
+    async fn test_kbs_registration_ca() {
+        let server = async |req: Request<_>, _| {
+            assert_eq!(req.method(), Method::GET);
+            Ok(serde_json::to_string(&Secret::default()).unwrap())
+        };
+        count_check!(2, server, |client| {
+            let mut spec = dummy_cluster().spec;
+            spec.trustee_secret = Some("trustee-tls".into());
+            spec.register_server_secret = Some("registration-tls".into());
+            let deployment = build_kbs_deployment(client, Default::default(), "image", &spec)
+                .await
+                .unwrap();
+            let pod = deployment.spec.unwrap().template.spec.unwrap();
+            let kbs = &pod.containers[0];
+            let mounts = kbs.volume_mounts.as_ref().unwrap();
+            let volumes = pod.volumes.as_ref().unwrap();
+            let ca = mounts
+                .iter()
+                .find(|m| m.mount_path == "/etc/ssl/certs/register-server-ca.pem")
+                .unwrap();
+            let serving = mounts.iter().find(|m| m.mount_path == "/etc/tls").unwrap();
+            assert_eq!(ca.name, "registration-tls");
+            assert_eq!(serving.name, "trustee-tls");
+            assert_eq!(ca.read_only, Some(true));
+            assert_eq!(ca.sub_path.as_deref(), Some("ca.crt"));
+            assert_eq!(serving.sub_path, None);
+            let secret_for = |mount: &VolumeMount| {
+                volumes
+                    .iter()
+                    .find(|v| v.name == mount.name)
+                    .unwrap()
+                    .secret
+                    .as_ref()
+                    .unwrap()
+            };
+            assert_eq!(secret_for(serving).secret_name, spec.trustee_secret);
+            assert!(secret_for(serving).items.is_none());
+            let source = secret_for(ca);
+            assert_eq!(source.secret_name, spec.register_server_secret);
+            let items = source.items.as_ref().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!((&*items[0].key, &*items[0].path), ("ca.crt", "ca.crt"));
+            assert_eq!(kbs.command.as_ref().unwrap()[0], "/usr/local/bin/kbs");
+        });
+    }
+
+    #[tokio::test]
+    async fn test_kbs_without_registration_ca() {
+        let server = async |req: Request<_>, _| panic!("unexpected API interaction: {req:?}");
+        count_check!(0, server, |client| {
+            let spec = dummy_cluster().spec;
+            let deployment = build_kbs_deployment(client, Default::default(), "image", &spec)
+                .await
+                .unwrap();
+            let pod = deployment.spec.unwrap().template.spec.unwrap();
+            let mounts = pod.containers[0].volume_mounts.as_ref().unwrap();
+            assert!(
+                mounts
+                    .iter()
+                    .all(|m| m.mount_path != REGISTER_SERVER_CA_PATH)
+            );
+        });
+    }
+
+    #[tokio::test]
     async fn test_generate_kbs_depl_error() {
-        let clos = |client| generate_kbs_deployment(client, Default::default(), "image", &None);
+        let spec = dummy_cluster().spec;
+        let clos = |client| generate_kbs_deployment(client, Default::default(), "image", &spec);
         test_error_method!(clos, Method::POST);
     }
 

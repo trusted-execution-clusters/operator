@@ -29,6 +29,13 @@ timeout = 5
 name = "resource"
 storage_backend_type = "kvstorage"
 
+[[plugins]]
+name = "proxy"
+upstreams = [
+  { name = "registration", endpoint = "<REGISTER_SERVER_URL>" },
+]
+encrypt_response = true
+
 [storage_backend]
 storage_type = "LocalJson"
 

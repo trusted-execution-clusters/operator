@@ -10,10 +10,15 @@ use k8s_openapi::api::core::v1::ObjectReference;
 use k8s_openapi::api::core::v1::{
     Container, ContainerPort, Node, PodSpec, PodTemplateSpec, Service, ServicePort, ServiceSpec,
 };
+use k8s_openapi::api::networking::v1::{
+    NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
+    NetworkPolicySpec,
+};
 use k8s_openapi::apimachinery::pkg::{
     apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference},
     util::intstr::IntOrString,
 };
+use kube::api::{Patch, PatchParams};
 use kube::runtime::{
     controller::{Action, Controller},
     events::EventType,
@@ -45,7 +50,7 @@ pub async fn create_register_server_deployment(
     let labels = BTreeMap::from([("app".to_string(), REGISTER_SERVER_APP_LABEL.to_string())]);
 
     let mut args = vec!["--port".to_string(), REGISTER_SERVER_PORT.to_string()];
-    let volumes = read_certificate(client.clone(), secret).await?;
+    let volumes = read_certificate(client.clone(), secret, TLS_DIR, None).await?;
     if volumes.is_some() {
         args.push("--cert-path".to_string());
         args.push(format!("{TLS_DIR}/tls.crt"));
@@ -97,21 +102,55 @@ pub async fn create_register_server_deployment(
     Ok(())
 }
 
-pub async fn create_register_server_service(
+pub async fn reconcile_registration_network(
     client: Client,
     owner_reference: OwnerReference,
     register_server_port: Option<i32>,
 ) -> Result<()> {
-    let app_label = "register-server";
-    let labels = BTreeMap::from([("app".to_string(), app_label.to_string())]);
+    let labels = BTreeMap::from([("app".to_string(), REGISTER_SERVER_APP_LABEL.to_string())]);
+    let metadata = ObjectMeta {
+        name: Some(REGISTER_SERVER_SERVICE.to_string()),
+        labels: Some(labels.clone()),
+        owner_references: Some(vec![owner_reference]),
+        ..Default::default()
+    };
+    // Select KBS pods in this namespace only. Ingress uses the pod's target port.
+    let policy = NetworkPolicy {
+        metadata: metadata.clone(),
+        spec: Some(NetworkPolicySpec {
+            pod_selector: Some(LabelSelector {
+                match_labels: Some(labels.clone()),
+                ..Default::default()
+            }),
+            policy_types: Some(vec!["Ingress".to_string()]),
+            ingress: Some(vec![NetworkPolicyIngressRule {
+                from: Some(vec![NetworkPolicyPeer {
+                    pod_selector: Some(LabelSelector {
+                        match_labels: Some(BTreeMap::from([(
+                            "app".into(),
+                            TRUSTEE_APP_LABEL.into(),
+                        )])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ports: Some(vec![NetworkPolicyPort {
+                    protocol: Some("TCP".into()),
+                    port: Some(IntOrString::Int(REGISTER_SERVER_PORT)),
+                    ..Default::default()
+                }]),
+            }]),
+            ..Default::default()
+        }),
+    };
+    let params = PatchParams::apply("trusted-cluster-operator").force();
+    let policies: Api<NetworkPolicy> = Api::default_namespaced(client.clone());
+    policies
+        .patch(REGISTER_SERVER_SERVICE, &params, &Patch::Apply(policy))
+        .await?;
 
     let service = Service {
-        metadata: ObjectMeta {
-            name: Some(REGISTER_SERVER_SERVICE.to_string()),
-            labels: Some(labels.clone()),
-            owner_references: Some(vec![owner_reference]),
-            ..Default::default()
-        },
+        metadata,
         spec: Some(ServiceSpec {
             selector: Some(labels),
             ports: Some(vec![ServicePort {
@@ -127,8 +166,10 @@ pub async fn create_register_server_service(
         ..Default::default()
     };
 
-    create_or_info_if_exists(client, &service).await?;
-    info!("Register server service created successfully");
+    let services: Api<Service> = Api::default_namespaced(client);
+    services
+        .patch(REGISTER_SERVER_SERVICE, &params, &Patch::Apply(service))
+        .await?;
     Ok(())
 }
 
@@ -396,15 +437,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_reg_server_svc_success() {
-        let clos = |client| create_register_server_service(client, Default::default(), None);
-        test_create_success::<_, _, Service>(clos).await;
+    async fn test_registration_network() {
+        let clos = async |req: Request<kube::client::Body>, ctr| {
+            assert_eq!(req.method(), Method::PATCH);
+            let body = get_body_string(req).await;
+            let resource: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let spec = &resource["spec"];
+            if ctr == 0 {
+                assert_eq!(resource["kind"], "NetworkPolicy");
+                assert_eq!(
+                    spec["podSelector"]["matchLabels"]["app"],
+                    REGISTER_SERVER_APP_LABEL
+                );
+                assert_eq!(
+                    spec["ingress"],
+                    serde_json::json!([{
+                        "from": [{"podSelector": {"matchLabels": {"app": TRUSTEE_APP_LABEL}}}],
+                        "ports": [{"protocol": "TCP", "port": REGISTER_SERVER_PORT}]
+                    }])
+                );
+            } else {
+                assert_eq!(resource["kind"], "Service");
+                assert_eq!(spec["type"], "ClusterIP");
+                assert_eq!(spec["ports"][0]["port"], 80);
+                assert_eq!(spec["ports"][0]["targetPort"], REGISTER_SERVER_PORT);
+            }
+            Ok(body)
+        };
+        count_check!(2, clos, |client| {
+            reconcile_registration_network(client, Default::default(), Some(80))
+                .await
+                .unwrap();
+        });
     }
 
     #[tokio::test]
-    async fn test_create_reg_server_svc_error() {
-        let clos = |client| create_register_server_service(client, Default::default(), Some(80));
-        test_error_method!(clos, Method::POST);
+    async fn test_registration_policy_failure_stops_service_creation() {
+        let clos = |client| reconcile_registration_network(client, Default::default(), None);
+        test_error_method!(clos, Method::PATCH);
     }
 
     #[tokio::test]

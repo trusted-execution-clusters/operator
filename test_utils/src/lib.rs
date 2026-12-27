@@ -793,10 +793,7 @@ impl TestContext {
         }
 
         let platform = get_k8s_platform(&self.client, &self.test_namespace);
-        let svc = REGISTER_SERVER_SERVICE;
-        let depl = REGISTER_SERVER_DEPLOYMENT;
         let test_name = &self.test_name;
-        platform.expose(svc, depl, REG_CERT, test_name).await?;
         let svc = TRUSTEE_SERVICE;
         let depl = TRUSTEE_DEPLOYMENT;
         platform.expose(svc, depl, TRUSTEE_CERT, test_name).await?;
@@ -833,6 +830,46 @@ impl TestContext {
 
         let tec_api: Api<TrustedExecutionCluster> = Api::namespaced(self.client.clone(), ns);
         wait_for_install(&tec_api, constants::TEC_NAME).await?;
+        Ok(())
+    }
+
+    /// Check direct access from a non-KBS pod after a successful proxied registration.
+    pub async fn verify_registration_isolation(&self) -> Result<()> {
+        let services: Api<Service> = Api::namespaced(self.client.clone(), &self.test_namespace);
+        let service = services.get(REGISTER_SERVER_SERVICE).await?;
+        let spec = service.spec.context("Missing registration service spec")?;
+        anyhow::ensure!(
+            spec.type_.as_deref() == Some("ClusterIP"),
+            "Registration service is public"
+        );
+        let ports = spec.ports.context("Missing registration service ports")?;
+        let port = ports
+            .first()
+            .context("Missing registration service port")?
+            .port;
+        let url = format!("https://{REGISTER_SERVER_SERVICE}:{port}/");
+        let source = format!("deployment/{ATTESTATION_KEY_REGISTER_DEPLOYMENT}");
+        // A TLS or HTTP error also means TCP connected, so only accept connection
+        // refusal or timeout before the TCP handshake. DNS and exec errors must fail.
+        let output = kubectl()
+            .args(["exec", "-n", &self.test_namespace, &source, "--", "curl"])
+            .args([
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "10",
+            ])
+            .args(["-sS", "-o", "/dev/null", "-w", "%{time_connect}", &url])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            matches!(output.status.code(), Some(7 | 28)) && output.stdout == b"0.000000",
+            "Expected direct registration access to be blocked from {source}, got {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 

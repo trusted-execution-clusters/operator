@@ -79,14 +79,14 @@ pub async fn generate_ignition(config: &VmConfig) -> Result<serde_json::Value> {
     use ignition_config::v3_6::*;
     let client = config.client.clone();
     let ns = &config.namespace;
-    let port = Some(REGISTER_SERVER_PORT);
-    let register_server_url = get_cluster_url(&client, ns, REGISTER_SERVER_SERVICE, port).await?;
+    let port = Some(TRUSTEE_PORT);
+    let trustee_url = get_cluster_url(&client, ns, TRUSTEE_SERVICE, port).await?;
     let ignition = Ignition {
-        version: "3.6.0".to_string(),
+        version: "3.7.0-experimental".to_string(),
         config: Some(IgnitionConfig {
             merge: Some(vec![Resource {
                 source: Some(format!(
-                    "https://{register_server_url}/{REGISTER_SERVER_RESOURCE}"
+                    "trustee://{trustee_url}/proxy/registration/{REGISTER_SERVER_RESOURCE}"
                 )),
                 ..Default::default()
             }]),
@@ -186,7 +186,9 @@ pub trait NodeBackend: Send + Sync {
         // Extract the UUID from the Clevis token in the LUKS header
         let root_volume = self.get_root_volume().await?;
         let uuid_cmd = format!(
-            "sudo cryptsetup token export --token-id 0 /dev/{root_volume} | jq -r \".jwe.protected\" | jose b64 dec -i- | jq -r \".clevis.path\" | cut -d/ -f2"
+            "sudo cryptsetup token export --token-id 0 /dev/{root_volume} \
+             | jq -er '.jwe.protected' | jose b64 dec -i- \
+             | jq -er '(.clevis.trustee.path // .clevis.path) | split(\"/\")[1]'"
         );
         let ctx = "Failed to extract UUID from VM";
         let uuid_output = self.ssh_exec(&uuid_cmd).await.context(ctx)?;
